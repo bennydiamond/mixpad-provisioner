@@ -1,0 +1,7 @@
+# Per-machine secrets, built artifacts, generated keys, backups, and runtime logs.
+.env
+packages/*.tar.gz
+keys/
+logs/*.log
+backups/
+payload/do_upgrade_oem

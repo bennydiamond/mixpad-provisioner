@@ -1,0 +1,112 @@
+# MixPad D1 Initial Takeover & One-Shot Provisioner
+
+Standalone, disposable toolkit to take over one or more **factory-stock** Orvibo MixPad D1
+devices over Wi-Fi (no serial console or enclosure opening required) and convert them in a
+single pass to the full OpenMixPad firmware from the [`mixpad_rea`](mixpad_rea/) submodule.
+
+Once your MixPad(s) are provisioned, you no longer need this repository — use `mixpad_rea`
+directly for ongoing updates.
+
+## Prerequisites
+
+- Linux laptop with Docker + Compose plugin (`docker compose`)
+- Wi-Fi adapter supporting AP mode (`iw list` → "Supported interface modes" includes `AP`)
+- Port 53 free on `AP_IFACE` (if `systemd-resolved` holds `:53`, set `DNSStubListener=no` in
+  `/etc/systemd/resolved.conf` and restart it)
+
+## Quick Start
+
+```bash
+# 1. Clone with the mixpad_rea submodule
+git clone --recurse-submodules <REPO_URL> mixpad-provisioner
+cd mixpad-provisioner
+
+# 2. Interactive setup wizard: configures .env (SSID, multiple ALLOWED_MACS,
+#    custom SSH key & root password) and initializes mixpad_rea's build container
+./scripts/init.sh
+
+# 3. Build everything: mixpad_rea full update package + recovery suite,
+#    customized takeover OTA archive, and Docker images
+./scripts/build.sh
+
+# 4. Start the softAP + spoofed Orvibo OTA stack
+./scripts/run.sh up --release-wifi
+```
+
+Every script supports `-h` / `--help` and prints usage on invalid arguments.
+
+## Step-by-Step: Takeover & Provision
+
+### 1. Re-enable SSH on each stock MixPad
+- **Already on your home Wi-Fi (`WIFI_SPOOF_MODE=1`, field-verified):** In `init.sh`, choose
+  Wi-Fi spoof mode, set `AP_SSID` and `AP_PASSPHRASE` to match your real Wi-Fi, list all
+  target device MACs (comma-separated) in `ALLOWED_MACS`, and temporarily block those MACs
+  on your main Wi-Fi controller (or power off your main AP). Power-cycle the MixPad so it
+  joins the laptop softAP.
+- **Factory-reset / never provisioned (`WIFI_SPOOF_MODE=0`, experimental — see [`TODO.md`](TODO.md)):**
+  Choose decoy AP mode in `init.sh` (which disables the MAC allowlist so phones with
+  randomized MACs can join freely), use a dedicated decoy `AP_SSID`, and pair the MixPad via
+  Orvibo's app flow.
+- On the MixPad panel, trigger **Check for update**. Each check takes **~60 seconds** (two
+  30s `lgs.orvibo.com` HTTPS timeouts before falling back to plaintext `homemate.orvibo.com`).
+  Tap **Update** (another ~60s check, then `do_upgrade_oem` runs live as root with no reboot).
+- Check connected devices and leases:
+  ```bash
+  ./scripts/run.sh status
+  ```
+
+### 2. One-shot full provisioning
+Preview with `--dry-run`, then run the full conversion:
+```bash
+./scripts/run.sh provision --device root@10.201.126.83 --dry-run
+./scripts/run.sh provision --device root@10.201.126.83
+```
+
+What `provision` does (power-loss-safe, resumable):
+1. **Locks in persistent SSH first** (`S50dropbear`, `S01logging`, host keys, your
+   `authorized_keys`, and hashed `ROOT_PASSWORD`), then verifies key-auth SSH before making
+   any destructive change. SSH is never disrupted by later phases.
+2. **Backs up every partition it will modify** (`/oem`, `/userdata`, `/orb_data`,
+   `/overlay/upper`) directly to `backups/<mac>-<timestamp>/` on your laptop (with SHA-256
+   checksums and `RESTORE.txt`) before any file is erased or altered (`--skip-backup` to
+   bypass).
+3. **Fixes DHCP IP hopping** (`clientid` + persistent MAC-seeded `/userdata/cfg/dhcpcd.duid`).
+4. **Stops stock Orvibo daemons & purges bloatware** across `/oem` and `/userdata` (~235 MB
+   freed before installing the custom stack).
+5. **Bootstraps `/orb_data/recovery/`** (cleans stock `/orb_data/local_music/` and installs
+   `mixpad_updater`, `mixpad_recovery_web`, `mixpad_recovery_lcd`).
+6. **Installs one-time scripts & assets** (`proc_limits.sh`, `btn_listener.sh`,
+   `power-key.sh`, `thermal_supervisor.sh`, `apply_network.sh`, `pw_recovery.sh`, D-Bus
+   policy `org.mixpad.conf`, and `provisioning_success.wav`).
+7. **Applies the `full` update package** via `mixpad_updater apply --no-services --no-reboot`
+   (writes `/userdata/update-manifest.json` so all 40 components verify clean from boot 1).
+8. **Arms `S98_lunch_init` and `/etc/power-key.sh`**, applies `TARGET_WIFI_MODE` (`keep`,
+   `set`, or `clear` — so you can preserve existing Wi-Fi, pre-seed target credentials, or
+   boot cleanly into SoftAP/BLE Improv onboarding without Wi-Fi credentials), verifies
+   SHA-256 checksums, locks `/overlay` and `/oem` read-only, and reboots into OpenMixPad.
+9. **Runs post-boot verification** (`mixpad_updater verify-installed`, single `syslogd`,
+   `S50dropbear`, `:8080/healthz`, `mixpad_gui`, disk/RAM/BT checks).
+
+### 3. Resume or safe restart after an interruption
+- **Interrupted mid-way (Ctrl-C, Wi-Fi drop, power loss)?** Simply re-run the same command:
+  `./scripts/run.sh provision --device root@<IP>` — completed phases in
+  `/userdata/.provision_state` are automatically skipped.
+- **Need a clean restart?** Pass `--restart` to wipe partial provisioning artifacts and
+  restart from Phase 1 while **preserving SSH keys, `S50dropbear`, and Wi-Fi credentials**.
+
+### 4. Tear down & hand off to your main Wi-Fi
+```bash
+./scripts/run.sh down --restore-wifi
+```
+Unblock the device MAC(s) on your main Wi-Fi controller and reboot the MixPad — it will
+rejoin your main Wi-Fi with its deterministic MAC Client ID (`Option 61`) and full
+OpenMixPad software.
+
+## Logs & Troubleshooting
+
+Two upload-ready logs are maintained automatically (with `AP_PASSPHRASE` and `ROOT_PASSWORD`
+redacted):
+- `logs/build.log` — output of `scripts/init.sh` (submodule setup) and `scripts/build.sh`
+- `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`), including an
+  automatic remote diagnostic dump (`df -h`, `mount`, `ps`, `/var/log/messages`,
+  `.provision_state`, container logs) if `provision` encounters an error.

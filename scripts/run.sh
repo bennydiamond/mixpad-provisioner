@@ -1,0 +1,754 @@
+#!/usr/bin/env bash
+# Runs the stock MixPad D1 takeover softAP/OTA stack and performs one-shot full
+# provisioning from the mixpad_rea submodule.
+#
+# All output and failure diagnostics are written to logs/run.log (secrets are
+# never logged) so the log can be shared for troubleshooting.
+#
+# Usage:
+#   scripts/run.sh <COMMAND> [OPTIONS]
+#
+# Commands:
+#   up [--release-wifi]        Start takeover softAP + OTA API containers
+#   down [--restore-wifi]      Stop takeover containers (optionally restore Wi-Fi)
+#   status                     Show container status, DHCP leases, and OTA logs
+#   logs [softap|api]          Follow container logs
+#   provision [OPTIONS]        Convert a stock-with-SSH MixPad to full OpenMixPad
+#
+# Provision options:
+#   --device USER@HOST         Target device (e.g. root@10.201.126.83). If omitted,
+#                              lists active DHCP leases from takeover-softap.
+#   --identity FILE            SSH private key (default: SSH_KEY_FILE in .env)
+#   --dry-run                  Print every planned phase without touching the device
+#   --yes                      Skip interactive confirmation prompt
+#   --no-reboot                Stop after locking partitions read-only (do not reboot)
+#   --restart                  Wipe partial provisioning state and restart from Phase 1
+#                              (NEVER touches SSH keys, shadow.custom, S50dropbear, or Wi-Fi)
+#   --skip-backup              Skip pre-modification partition backup (not recommended)
+#   --verify-only              Only run post-boot verification against --device
+#   -h, --help                 Show this help message and exit
+#
+# Resumability & safety:
+#   - Phase 1 locks in persistent SSH (S50dropbear + keys) and verifies key auth
+#     before any destructive step. SSH is never disrupted by later phases.
+#   - Phase 2 streams a full backup of /oem, /userdata, /orb_data, and /overlay/upper
+#     to backups/<mac>-<timestamp>/ on this laptop before any partition is modified.
+#   - Completed phases are recorded in /userdata/.provision_state so re-running
+#     after an interruption resumes cleanly from the last incomplete phase.
+#
+# Examples:
+#   ./scripts/run.sh up --release-wifi
+#   ./scripts/run.sh status
+#   ./scripts/run.sh provision --device root@10.201.126.83 --dry-run
+#   ./scripts/run.sh provision --device root@10.201.126.83 --yes
+#   ./scripts/run.sh provision --device root@192.168.1.231 --verify-only
+#   ./scripts/run.sh down --restore-wifi
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+
+[ $# -ge 1 ] || usage_error "$0" "missing command"
+
+cmd="$1"; shift
+case "$cmd" in
+	-h|--help) show_help "$0"; exit 0 ;;
+	up|down|status|logs|provision) ;;
+	*) usage_error "$0" "unknown command: $cmd" ;;
+esac
+
+dc() {
+	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "$@"
+}
+
+show_leases() {
+	if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-softap'; then
+		local leases
+		leases="$(docker exec takeover-softap cat /var/lib/misc/dnsmasq.leases 2>/dev/null || true)"
+		if [ -n "$leases" ]; then
+			info "Active DHCP leases on takeover-softap:"
+			printf '%s\n' "$leases" | awk '{printf "  %-16s  MAC=%s  host=%s\n", $3, $2, $4}'
+		else
+			info "No DHCP leases yet on takeover-softap."
+		fi
+	fi
+}
+
+# ============================================================================
+# Subcommands: up / down / status / logs
+# ============================================================================
+if [ "$cmd" = "up" ]; then
+	release_wifi=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--release-wifi) release_wifi=1 ;;
+			-h|--help) show_help "$0"; exit 0 ;;
+			*) usage_error "$0" "unknown option for 'up': $1" ;;
+		esac
+		shift
+	done
+	need_docker
+	require_env
+	init_log run "up"
+	pkg="$PROV_ROOT/packages/${PACKAGE_NAME:-HomeAI_OS_takeover_OTA.tar.gz}"
+	[ -f "$pkg" ] || die "takeover package not found: $pkg — run ./scripts/build.sh first"
+	if [ "$release_wifi" = 1 ]; then
+		if command -v nmcli >/dev/null 2>&1; then
+			info "Releasing ${AP_IFACE} from NetworkManager..."
+			nmcli device set "$AP_IFACE" managed no || warn "nmcli returned non-zero (try sudo nmcli device set $AP_IFACE managed no)"
+		else
+			warn "nmcli not found; ensure ${AP_IFACE} is unmanaged before hostapd starts"
+		fi
+	fi
+	info "Starting takeover containers (softap + api)..."
+	dc up -d
+	dc ps
+	info "Takeover stack is up."
+	info "Next: join your stock MixPad(s) to '${AP_SSID:-MixPad-OTA}', trigger an update check"
+	info "(each check takes ~60s due to the two 30s lgs.orvibo.com timeouts), then tap Update."
+	info "Check connected devices with: ./scripts/run.sh status"
+	exit 0
+fi
+
+if [ "$cmd" = "down" ]; then
+	restore_wifi=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--restore-wifi) restore_wifi=1 ;;
+			-h|--help) show_help "$0"; exit 0 ;;
+			*) usage_error "$0" "unknown option for 'down': $1" ;;
+		esac
+		shift
+	done
+	need_docker
+	require_env
+	init_log run "down"
+	info "Stopping takeover containers..."
+	dc down
+	if [ "$restore_wifi" = 1 ] && command -v nmcli >/dev/null 2>&1; then
+		info "Restoring ${AP_IFACE} to NetworkManager..."
+		nmcli device set "$AP_IFACE" managed yes || warn "nmcli returned non-zero"
+	fi
+	info "Takeover stack stopped. Remember to unblock device MAC(s) on your main Wi-Fi AP."
+	exit 0
+fi
+
+if [ "$cmd" = "status" ]; then
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-h|--help) show_help "$0"; exit 0 ;;
+			*) usage_error "$0" "unknown option for 'status': $1" ;;
+		esac
+		shift
+	done
+	need_docker
+	require_env
+	dc ps
+	echo
+	show_leases
+	echo
+	if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-api'; then
+		info "Recent takeover-api requests:"
+		docker logs --tail 15 takeover-api 2>&1 || true
+	fi
+	exit 0
+fi
+
+if [ "$cmd" = "logs" ]; then
+	svc=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			softap|api) svc="$1" ;;
+			-h|--help) show_help "$0"; exit 0 ;;
+			*) usage_error "$0" "unknown argument for 'logs': $1" ;;
+		esac
+		shift
+	done
+	need_docker
+	require_env
+	if [ -n "$svc" ]; then
+		exec docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" logs -f "$svc"
+	else
+		exec docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" logs -f
+	fi
+fi
+
+# ============================================================================
+# Subcommand: provision
+# ============================================================================
+device=""
+identity_override=""
+dry_run=0
+assume_yes=0
+no_reboot=0
+restart_mode=0
+skip_backup=0
+verify_only=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--device)
+			[ $# -ge 2 ] || usage_error "$0" "--device requires USER@HOST"
+			device="$2"; shift ;;
+		--identity)
+			[ $# -ge 2 ] || usage_error "$0" "--identity requires a file path"
+			identity_override="$2"; shift ;;
+		--dry-run) dry_run=1 ;;
+		--yes) assume_yes=1 ;;
+		--no-reboot) no_reboot=1 ;;
+		--restart) restart_mode=1 ;;
+		--skip-backup) skip_backup=1 ;;
+		--verify-only) verify_only=1 ;;
+		-h|--help) show_help "$0"; exit 0 ;;
+		*) usage_error "$0" "unknown option for 'provision': $1" ;;
+	esac
+	shift
+done
+
+if [ -z "$device" ]; then
+	warn "No --device specified."
+	show_leases
+	usage_error "$0" "specify --device root@<IP> (e.g. ./scripts/run.sh provision --device root@10.201.126.83)"
+fi
+
+require_env
+if [ -n "$identity_override" ]; then
+	export SSH_KEY_FILE="$identity_override"
+	export SSH_PUBKEY_FILE="${identity_override}.pub"
+fi
+resolve_ssh_keys
+
+init_log run "provision --device $device dry_run=$dry_run no_reboot=$no_reboot restart=$restart_mode verify_only=$verify_only"
+
+SSH_OPTS=(-o "ForwardX11=no" -o "BatchMode=yes" -o "StrictHostKeyChecking=no" -o "UserKnownHostsFile=/dev/null" -o "LogLevel=ERROR" -o "ConnectTimeout=8" -i "$SSH_KEY_PATH")
+STATE_FILE="/userdata/.provision_state"
+
+d_ssh() {
+	# shellcheck disable=SC2029
+	ssh "${SSH_OPTS[@]}" "$device" "$@"
+}
+
+d_copy() {
+	local src="$1" dst="$2" mode="$3"
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] copy $src -> $device:$dst (mode $mode)"
+		return 0
+	fi
+	d_ssh "cat > '${dst}.provtmp' && chmod '$mode' '${dst}.provtmp' && mv '${dst}.provtmp' '$dst'" < "$src"
+}
+
+dump_device_diagnostics() {
+	warn "=== Capturing diagnostic bundle to $PROV_LOG_FILE ==="
+	d_ssh '
+		echo "--- .provision_state ---"; cat /userdata/.provision_state 2>&1 || true
+		echo "--- df -h ---"; df -h /oem /userdata /orb_data /overlay 2>&1 || true
+		echo "--- mount ---"; mount 2>&1 || true
+		echo "--- ps ---"; ps 2>&1 || true
+		echo "--- /var/log/messages (tail 40) ---"; tail -n 40 /var/log/messages 2>&1 || true
+	' 2>&1 || warn "Could not reach $device over SSH for diagnostics"
+	if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-api'; then
+		echo "--- takeover-api logs (tail 20) ---"
+		docker logs --tail 20 takeover-api 2>&1 || true
+	fi
+	warn "Provisioning failed. Share $PROV_LOG_FILE when reporting an issue."
+	warn "To resume cleanly: ./scripts/run.sh provision --device $device"
+	warn "To wipe partial state and restart (preserving SSH): ./scripts/run.sh provision --device $device --restart"
+}
+
+on_err() {
+	local rc=$?
+	trap - ERR
+	warn "Command failed (exit $rc) during provisioning."
+	[ "$dry_run" = 0 ] && dump_device_diagnostics
+	exit "$rc"
+}
+trap on_err ERR
+
+verify_post_boot() {
+	info "[Phase 9/9] Running post-boot verification on $device..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] would verify mixpad_updater verify-installed, syslogd, S50dropbear, :8080/healthz, mixpad_gui, df -h"
+		return 0
+	fi
+	d_ssh '/orb_data/recovery/mixpad_updater verify-installed'
+	d_ssh 'sh -s' <<'REMOTE'
+		echo "--- Hostname & uptime ---"
+		hostname; uptime
+		echo "--- Disk usage ---"
+		df -h /oem /userdata /orb_data /overlay
+		echo "--- Memory ---"
+		free -m
+		echo "--- Bluetooth (expected DOWN in station mode) ---"
+		hciconfig hci0 2>&1 || true
+		echo "--- Key processes ---"
+		ps | grep -E "syslogd|dropbear|S50dropbear|mixpad_" | grep -v grep || true
+		syslog_cnt="$(pidof syslogd | wc -w)"
+		echo "syslogd count: $syslog_cnt"
+		[ "$syslog_cnt" -eq 1 ] || echo "WARN: expected 1 syslogd process, found $syslog_cnt"
+		echo "--- /healthz ---"
+		if command -v curl >/dev/null 2>&1; then
+			curl -sf http://127.0.0.1:8080/healthz && echo " (OK)" || echo "WARN: /healthz not responding yet"
+		fi
+REMOTE
+	info "Post-boot verification complete."
+}
+
+if [ "$verify_only" = 1 ]; then
+	verify_post_boot
+	exit 0
+fi
+
+# --- Preflight: local artifacts ----------------------------------------------
+FULL_PKG="$SUBMODULE_DIR/build/update/full/mixpad-update.tar.gz"
+SERVICES_DIR="$SUBMODULE_DIR/services"
+CHIME_WAV="$SUBMODULE_DIR/assets/sounds/provisioning_success.wav"
+BOOTSTRAP_SH="$SUBMODULE_DIR/deploy/bootstrap.sh"
+
+for req in \
+	"$FULL_PKG" \
+	"$BOOTSTRAP_SH" \
+	"$CHIME_WAV" \
+	"$SUBMODULE_DIR/src/recovery/mixpad_updater" \
+	"$SUBMODULE_DIR/src/recovery/mixpad_recovery_web" \
+	"$SUBMODULE_DIR/src/recovery/mixpad_recovery_lcd" \
+	"$SERVICES_DIR/S01logging" \
+	"$SERVICES_DIR/S50dropbear" \
+	"$SERVICES_DIR/S98_lunch_init" \
+	"$SERVICES_DIR/proc_limits.sh" \
+	"$SERVICES_DIR/btn_listener.sh" \
+	"$SERVICES_DIR/power-key.sh" \
+	"$SERVICES_DIR/thermal_supervisor.sh" \
+	"$SERVICES_DIR/apply_network.sh" \
+	"$SERVICES_DIR/pw_recovery.sh" \
+	"$SERVICES_DIR/dbus/org.mixpad.conf"
+do
+	[ -f "$req" ] || die "missing required artifact: $req — run ./scripts/build.sh first"
+done
+
+info "Preflight: checking SSH access and mounts on $device..."
+d_ssh 'sh -s' <<'REMOTE'
+	for m in /oem /overlay /userdata /orb_data; do
+		awk -v mp="$m" '$2 == mp { found=1 } END { exit !found }' /proc/mounts || { echo "missing mount: $m" >&2; exit 1; }
+	done
+	df -h /oem /userdata /orb_data /overlay
+REMOTE
+
+# --- Confirmation prompt -----------------------------------------------------
+if [ "$dry_run" = 0 ] && [ "$assume_yes" = 0 ]; then
+	printf '\nWARNING: This will permanently remove stock Orvibo firmware from %s\n' "$device" >&2
+	printf 'and install the full OpenMixPad stack. SSH access is locked in first and preserved.\n' >&2
+	printf 'Continue? [y/N]: ' >&2
+	IFS= read -r ans || true
+	case "$ans" in
+		y|Y|yes|YES) ;;
+		*) info "Aborted by user."; exit 0 ;;
+	esac
+fi
+
+# --- Optional safe --restart (wipes partial provisioning state, NEVER SSH) ---
+if [ "$restart_mode" = 1 ]; then
+	info "Safe restart requested: wiping partial provisioning state (preserving SSH & Wi-Fi)..."
+	if [ "$dry_run" = 0 ]; then
+		d_ssh '
+			mount -o remount,rw /oem 2>/dev/null || true
+			rm -f /userdata/.provision_state /tmp/mixpad-provision-*.tar.gz /userdata/update-manifest.json /orb_data/.update_in_progress
+			rm -rf /userdata/flutter_gui /orb_data/recovery
+			sync
+		'
+	fi
+fi
+
+# Read existing state for resumability.
+current_state=""
+if [ "$dry_run" = 0 ]; then
+	current_state="$(d_ssh "cat '$STATE_FILE' 2>/dev/null || true")"
+	if [ -n "$current_state" ]; then
+		info "Detected previous provisioning state — resuming cleanly from last incomplete phase."
+	fi
+fi
+
+phase_done() {
+	printf '%s\n' "$current_state" | grep -qx "$1"
+}
+
+mark_phase() {
+	if [ "$dry_run" = 0 ]; then
+		d_ssh "printf '%s\n' '$1' >> '$STATE_FILE' && sync"
+		current_state="$(printf '%s\n%s\n' "$current_state" "$1")"
+	fi
+}
+
+# ============================================================================
+# Phase 1/9: Lock in persistent SSH (S50dropbear, keys, shadow, S01logging)
+# ============================================================================
+if phase_done "phase_1_ssh"; then
+	info "[Phase 1/9] Persistent SSH & S01logging already locked in (skipping)."
+else
+	info "[Phase 1/9] Locking in persistent SSH (S50dropbear), keys, shadow.custom, and S01logging..."
+	pubkey_str="$(tr -d '\r\n' < "$SSH_PUBKEY_PATH")"
+	shadow_line="$(make_shadow_line "${ROOT_PASSWORD:-mixpad}")"
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] remount /oem + /overlay rw, write /oem/{dropbear,ssh_keys/authorized_keys,shadow.custom}, install S01logging + S50dropbear, restart S50dropbear, verify key auth"
+	else
+		d_ssh "mount -o remount,rw /oem && mount -o remount,rw /overlay"
+		# Host keys (generate if absent), authorized_keys, shadow.custom
+		d_ssh '
+			mkdir -p /oem/dropbear /oem/ssh_keys
+			chmod 700 /oem/dropbear /oem/ssh_keys
+			[ -f /oem/dropbear/dropbear_rsa_host_key ] || dropbearkey -t rsa -f /oem/dropbear/dropbear_rsa_host_key >/dev/null
+			[ -f /oem/dropbear/dropbear_ecdsa_host_key ] || dropbearkey -t ecdsa -f /oem/dropbear/dropbear_ecdsa_host_key >/dev/null
+		'
+		printf '%s\n' "$pubkey_str" | d_ssh 'cat > /oem/ssh_keys/authorized_keys && chmod 600 /oem/ssh_keys/authorized_keys'
+		printf '%s\n' "$shadow_line" | d_ssh 'cat > /oem/shadow.custom && chmod 600 /oem/shadow.custom'
+
+		d_copy "$SERVICES_DIR/S01logging" "/etc/init.d/S01logging" "0755"
+		d_copy "$SERVICES_DIR/S50dropbear" "/etc/init.d/S50dropbear" "0755"
+
+		# Commit overlay immediately and activate Tier-0 S50dropbear (SSH + Telnet + 5s WDT).
+		# Pre-create /var/run/dropbear (on tmpfs /run) before remounting /overlay ro, and run
+		# restart detached because S50dropbear calls `killall -9 dropbear`.
+		d_ssh 'mkdir -p /var/run/dropbear && sync && mount -o remount,ro /overlay && (sleep 1; /etc/init.d/S50dropbear restart) </dev/null >/dev/null 2>&1 &' || true
+		sleep 5
+		# Verify SSH key auth still works before touching anything else!
+		d_ssh 'id >/dev/null && pidof dropbear >/dev/null'
+		info "Verified: persistent SSH (S50dropbear) is active and accepting key auth."
+	fi
+	mark_phase "phase_1_ssh"
+fi
+
+# ============================================================================
+# Phase 2/9: Full pre-modification backup (/oem, /userdata, /orb_data, /overlay)
+# ============================================================================
+if [ "$skip_backup" = 1 ]; then
+	warn "[Phase 2/9] Skipping pre-modification backup (--skip-backup)."
+elif phase_done "phase_2_backup"; then
+	info "[Phase 2/9] Pre-modification backup already completed (skipping)."
+else
+	info "[Phase 2/9] Backing up /oem, /userdata, /orb_data, and /overlay/upper to host (this takes ~20-45s)..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] stream tar.gz backups of /oem, /userdata, /orb_data, /overlay/upper into backups/<mac>-<timestamp>/"
+	else
+		dev_mac="$(d_ssh 'cat /sys/class/net/wlan0/address 2>/dev/null || echo unknown' | tr -d ':\r\n')"
+		bkp_dir="$PROV_ROOT/backups/${dev_mac}-$(date -u '+%Y%m%d-%H%M%S')"
+		mkdir -p "$bkp_dir"
+		info "Backup directory: $bkp_dir"
+		for pair in "oem:/oem" "userdata:/userdata" "orb_data:/orb_data" "overlay_upper:/overlay/upper"; do
+			name="${pair%%:*}"
+			rpath="${pair#*:}"
+			info "  Backing up $rpath -> ${name}.tar.gz ..."
+			# BusyBox tar may exit 1 if a stock log file changes while reading; check archive integrity afterwards.
+			d_ssh "tar -C / -czf - '${rpath#/}' 2>/dev/null || true" > "$bkp_dir/${name}.tar.gz"
+			gzip -t "$bkp_dir/${name}.tar.gz" || die "backup archive verification failed for $bkp_dir/${name}.tar.gz"
+			sz="$(du -h "$bkp_dir/${name}.tar.gz" | awk '{print $1}')"
+			info "  Saved ${name}.tar.gz ($sz)"
+		done
+		(cd "$bkp_dir" && sha256sum ./*.tar.gz > SHA256SUMS)
+		cat > "$bkp_dir/RESTORE.txt" <<EOF
+Pre-provisioning stock backup captured $(_ts) from $device (MAC $dev_mac).
+Archives:
+  oem.tar.gz            (/oem)
+  userdata.tar.gz       (/userdata)
+  orb_data.tar.gz       (/orb_data)
+  overlay_upper.tar.gz  (/overlay/upper)
+
+To revert a device to stock over SSH (while S50dropbear keeps SSH alive):
+  1. Remount /oem and /overlay read-write on the device:
+       mount -o remount,rw /oem && mount -o remount,rw /overlay
+  2. Restore each archive from the host:
+       ssh -i <key> root@<IP> 'tar -C / -xzf -' < oem.tar.gz
+       ssh -i <key> root@<IP> 'tar -C / -xzf -' < userdata.tar.gz
+       ssh -i <key> root@<IP> 'tar -C / -xzf -' < orb_data.tar.gz
+       ssh -i <key> root@<IP> 'tar -C / -xzf -' < overlay_upper.tar.gz
+  3. sync && mount -o remount,ro /overlay && mount -o remount,ro /oem && reboot
+EOF
+		info "Full pre-modification backup verified in $bkp_dir"
+	fi
+	mark_phase "phase_2_backup"
+fi
+
+# ============================================================================
+# Phase 3/9: Deterministic DHCP (clientid + MAC-seeded dhcpcd.duid)
+# ============================================================================
+if phase_done "phase_3_dhcp"; then
+	info "[Phase 3/9] Deterministic DHCP already configured (skipping)."
+else
+	info "[Phase 3/9] Configuring deterministic DHCP (clientid + persistent dhcpcd.duid)..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] write /etc/dhcpcd.conf, seed /userdata/cfg/dhcpcd.duid from wlan0 MAC, symlink /etc/dhcpcd.duid"
+	else
+		d_ssh 'sh -s' <<'REMOTE'
+			mount -o remount,rw /overlay
+			cat > /etc/dhcpcd.conf <<'EOF'
+# Persistent dhcpcd configuration using hardware MAC Client ID
+hostname
+clientid
+#duid
+persistent
+option rapid_commit
+option domain_name_servers, domain_name, domain_search, host_name
+option classless_static_routes
+option ntp_servers
+option interface_mtu
+require dhcp_server_identifier
+slaac private
+EOF
+			chmod 644 /etc/dhcpcd.conf
+			mkdir -p /userdata/cfg
+			if [ ! -s /userdata/cfg/dhcpcd.duid ]; then
+				mac="$(cat /sys/class/net/wlan0/address 2>/dev/null || echo 00:00:00:00:00:00)"
+				printf "00:03:00:01:%s\n" "$mac" > /userdata/cfg/dhcpcd.duid
+				chmod 644 /userdata/cfg/dhcpcd.duid
+			fi
+			ln -sf /userdata/cfg/dhcpcd.duid /etc/dhcpcd.duid
+			sync
+			mount -o remount,ro /overlay
+REMOTE
+	fi
+	mark_phase "phase_3_dhcp"
+fi
+
+# ============================================================================
+# Phase 4/9: Stop stock Orvibo daemons & purge stock bloatware
+# ============================================================================
+if phase_done "phase_4_purge"; then
+	info "[Phase 4/9] Stock bloatware already purged (skipping)."
+else
+	info "[Phase 4/9] Stopping stock Orvibo daemons and purging stock bloatware (freeing ~235 MB)..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] stop stock Orvibo processes (keeping SSH/Wi-Fi/DBus), purge stock /oem and /userdata, verify >=70MB /oem and >=60MB /userdata free"
+	else
+		d_ssh 'sh -s' <<'REMOTE'
+			mount -o remount,rw /oem
+			# Stop stock Orvibo daemons ONLY (never touch dropbear, inetd, adbd, wpa_supplicant, dhcpcd, dbus-daemon).
+			for p in monitor guiservice vicenter vispeech vifamily intercom matterApp \
+			         blackboard_server system_manager resourcemanager audio_manager \
+			         mixpad_music ember_main mixpad_gui weston crond \
+			         wifi_monitor.sh orb_disk_monitor.sh zlog_convert.sh data_collection.sh; do
+				killall -9 "$p" 2>/dev/null || true
+			done
+
+			# Purge stock /oem bloat (verified against 192.168.1.231 & 10.201.126.83).
+			rm -rf /oem/app /oem/ember-host /oem/thirdparty /oem/dimmer_demo /oem/mixpad_dimmer_cli \
+			       /oem/orb_start.sh /oem/orb_start.sh.bak /oem/third_start.sh /oem/bt_server_init.sh \
+			       /oem/wifi_monitor.sh /oem/zlog_convert.sh /oem/zlog_convert_monitor.sh \
+			       /oem/data_collection.sh /oem/upload_log.sh /oem/upload_log_new.sh \
+			       /oem/snapshot.sh /oem/factory_start.sh /oem/file_convert.sh \
+			       /oem/mixpad_gui_start.sh /oem/orb_crontab.sh /oem/orb_disk_monitor.sh \
+			       /oem/set_turn_boot_logo /oem/system_get_music /oem/osversion \
+			       /oem/version /oem/version.json /oem/.ash_history
+			[ -d /oem/lib ] && find /oem/lib -mindepth 1 ! -name "libssl.so.1.1" ! -name "libcrypto.so.1.1" -exec rm -rf {} +
+			[ -d /oem/config ] && find /oem/config -mindepth 1 -maxdepth 1 ! -name "cacert.pem" -exec rm -rf {} +
+
+			# Purge stock /userdata bloat (preserving cfg/, bin/, lib/, recovery/, config/speech/, bt_pcba_test, wifi_chip).
+			rm -rf /userdata/log /userdata/orvibo-host /userdata/orvibo-vifamily /userdata/orvibo-gui \
+			       /userdata/orvibo-matterApp /userdata/orvibo-monitor \
+			       /userdata/physical_model /userdata/hardware /userdata/crontab \
+			       /userdata/data_collect /userdata/data_collection /userdata/res \
+			       /userdata/system /userdata/system_update_tmp /userdata/tmp_update_pack \
+			       /userdata/update_rst.txt /userdata/factoryResult.json /userdata/factoryPcbaResult.json \
+			       /userdata/.monitorAppReboot.flag /userdata/.monitorSysReboot.flag \
+			       /userdata/app_oem_update.bin /userdata/takeover.log \
+			       /userdata/config/blackboard.ini /userdata/config/blackboard.ini_bak \
+			       /userdata/config/blackboard_tmp.ini /userdata/config/control_stat_database.json \
+			       /userdata/config/control_stat_database_n.json /userdata/config/session_info.json \
+			       /userdata/config/start_uping_info.ini
+			sync
+
+			oem_avail_kb="$(df -k /oem | awk 'NR==2 {print $4}')"
+			ud_avail_kb="$(df -k /userdata | awk 'NR==2 {print $4}')"
+			echo "Free space after purge: /oem=${oem_avail_kb}KB  /userdata=${ud_avail_kb}KB"
+			[ "$oem_avail_kb" -ge 70000 ] || { echo "ERROR: /oem has <70MB free (${oem_avail_kb}KB)" >&2; exit 1; }
+			[ "$ud_avail_kb" -ge 60000 ]  || { echo "ERROR: /userdata has <60MB free (${ud_avail_kb}KB)" >&2; exit 1; }
+REMOTE
+	fi
+	mark_phase "phase_4_purge"
+fi
+
+# ============================================================================
+# Phase 5/9: Bootstrap permanent C recovery suite (/orb_data/recovery/)
+# ============================================================================
+if phase_done "phase_5_recovery"; then
+	info "[Phase 5/9] Recovery suite already bootstrapped (skipping)."
+else
+	info "[Phase 5/9] Bootstrapping permanent recovery suite in /orb_data/recovery/..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] clean stock files in /orb_data and install mixpad_updater, mixpad_recovery_web, mixpad_recovery_lcd into /orb_data/recovery/"
+	else
+		d_ssh 'sh -s' <<'REMOTE'
+			rm -f /oem/update-ed25519.pub
+			for entry in /orb_data/* /orb_data/.*; do
+				base="${entry##*/}"
+				case "$base" in
+					.|..|lost+found|.update_in_progress|recovery|recovery.*|"*"|".*") continue ;;
+				esac
+				rm -rf "$entry"
+			done
+			mkdir -p /orb_data/recovery
+REMOTE
+		for bin in mixpad_updater mixpad_recovery_web mixpad_recovery_lcd; do
+			d_copy "$SUBMODULE_DIR/src/recovery/$bin" "/orb_data/recovery/$bin" "0755"
+		done
+		d_ssh 'sync'
+	fi
+	mark_phase "phase_5_recovery"
+fi
+
+# ============================================================================
+# Phase 6/9: Install one-time /oem scripts, D-Bus policy, and chime
+# ============================================================================
+if phase_done "phase_6_onetime"; then
+	info "[Phase 6/9] One-time scripts, D-Bus policy, and chime already installed (skipping)."
+else
+	info "[Phase 6/9] Installing 6 one-time /oem/*.sh scripts, D-Bus policy, and provisioning chime..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] copy proc_limits.sh, btn_listener.sh, power-key.sh, thermal_supervisor.sh, apply_network.sh, pw_recovery.sh -> /oem/"
+		info "[dry-run] install /etc/dbus-1/system.d/org.mixpad.conf, remove com.orvibo.mixpadc.conf"
+		info "[dry-run] install /userdata/audio/provisioning_success.wav if absent"
+	else
+		d_ssh 'mount -o remount,rw /oem && mount -o remount,rw /overlay'
+		for s in proc_limits.sh btn_listener.sh power-key.sh thermal_supervisor.sh apply_network.sh pw_recovery.sh; do
+			d_copy "$SERVICES_DIR/$s" "/oem/$s" "0755"
+		done
+		d_ssh 'mkdir -p /etc/dbus-1/system.d && rm -f /etc/dbus-1/system.d/com.orvibo.mixpadc.conf'
+		d_copy "$SERVICES_DIR/dbus/org.mixpad.conf" "/etc/dbus-1/system.d/org.mixpad.conf" "0644"
+		d_ssh 'sync && mount -o remount,ro /overlay'
+
+		# Preserve any owner-customized chime.
+		if ! d_ssh '[ -f /userdata/audio/provisioning_success.wav ]'; then
+			d_ssh 'mkdir -p /userdata/audio'
+			d_copy "$CHIME_WAV" "/userdata/audio/provisioning_success.wav" "0644"
+		fi
+	fi
+	mark_phase "phase_6_onetime"
+fi
+
+# ============================================================================
+# Phase 7/9: Apply full update package (--no-services --no-reboot)
+# ============================================================================
+if phase_done "phase_7_full"; then
+	info "[Phase 7/9] Full update package already applied (skipping)."
+else
+	info "[Phase 7/9] Streaming and applying full update package (this takes ~30-60s, do not unplug)..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] stream $FULL_PKG -> /tmp/mixpad-provision.tar.gz and run /orb_data/recovery/mixpad_updater apply --no-services --no-reboot"
+	else
+		remote_pkg="/tmp/mixpad-provision-$$.tar.gz"
+		d_ssh 'mount -o remount,rw /oem'
+		d_ssh "cat > '$remote_pkg'" < "$FULL_PKG"
+		d_ssh "
+			set -e
+			/orb_data/recovery/mixpad_updater apply --package '$remote_pkg' --no-services --no-reboot
+			rm -f '$remote_pkg'
+		"
+	fi
+	mark_phase "phase_7_full"
+fi
+
+# ============================================================================
+# Phase 8/9: Arm S98_lunch_init & power-key.sh, lock partitions ro, reboot
+# ============================================================================
+if phase_done "phase_8_boot"; then
+	info "[Phase 8/9] Boot scripts already armed (skipping)."
+else
+	info "[Phase 8/9] Arming /etc/init.d/S98_lunch_init and /etc/power-key.sh, locking partitions read-only..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] verify /oem/system_init.sh + /oem/user_services.sh, install /etc/power-key.sh + /etc/init.d/S98_lunch_init, cmp verify, lock /overlay & /oem ro, reboot"
+	else
+		d_ssh '[ -x /oem/system_init.sh ] && [ -x /oem/user_services.sh ]' || die "/oem/system_init.sh or /oem/user_services.sh missing — refusing to arm S98_lunch_init"
+		d_ssh 'mount -o remount,rw /overlay'
+		d_copy "$SERVICES_DIR/power-key.sh" "/etc/power-key.sh" "0755"
+		d_copy "$SERVICES_DIR/S98_lunch_init" "/etc/init.d/S98_lunch_init" "0755"
+
+		# Verify critical overlay scripts byte-for-byte.
+		for f in S01logging S50dropbear S98_lunch_init; do
+			local_sum="$(sha256sum "$SERVICES_DIR/$f" | awk '{print $1}')"
+			remote_sum="$(d_ssh "sha256sum /etc/init.d/$f" | awk '{print $1}')"
+			[ "$local_sum" = "$remote_sum" ] || die "SHA-256 mismatch on /etc/init.d/$f"
+		done
+
+		# Apply requested target Wi-Fi mode right before final reboot (so Wi-Fi stays up during provisioning).
+		case "${TARGET_WIFI_MODE:-keep}" in
+			keep|"")
+				info "Target Wi-Fi mode: keep (preserving existing /userdata/cfg/wpa_supplicant.conf)"
+				;;
+			clear)
+				info "Target Wi-Fi mode: clear (removing /userdata/cfg/wpa_supplicant.conf -> boots into SoftAP/BLE Improv)"
+				d_ssh 'rm -f /userdata/cfg/wpa_supplicant.conf /userdata/cfg/.wpa_supplicant.conf.bak'
+				;;
+			set)
+				[ -n "${TARGET_WIFI_SSID:-}" ] || die "TARGET_WIFI_MODE=set requires TARGET_WIFI_SSID in .env"
+				info "Target Wi-Fi mode: set (writing /userdata/cfg/wpa_supplicant.conf for SSID '${TARGET_WIFI_SSID}')"
+				if [ -n "${TARGET_WIFI_PASSPHRASE:-}" ]; then
+					printf 'ctrl_interface=/var/run/wpa_supplicant\nap_scan=1\nupdate_config=1\n\nnetwork={\n\tssid="%s"\n\tpsk="%s"\n\tkey_mgmt=WPA-PSK\n}\n' \
+						"$TARGET_WIFI_SSID" "$TARGET_WIFI_PASSPHRASE" \
+						| d_ssh 'mkdir -p /userdata/cfg && cat > /userdata/cfg/wpa_supplicant.conf && chmod 600 /userdata/cfg/wpa_supplicant.conf'
+				else
+					printf 'ctrl_interface=/var/run/wpa_supplicant\nap_scan=1\nupdate_config=1\n\nnetwork={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' \
+						"$TARGET_WIFI_SSID" \
+						| d_ssh 'mkdir -p /userdata/cfg && cat > /userdata/cfg/wpa_supplicant.conf && chmod 600 /userdata/cfg/wpa_supplicant.conf'
+				fi
+				;;
+			*)
+				die "invalid TARGET_WIFI_MODE '${TARGET_WIFI_MODE}' in .env (expected keep, set, or clear)"
+				;;
+		esac
+
+		d_ssh "rm -f '$STATE_FILE' && sync && mount -o remount,ro /overlay && (mount -o remount,ro /oem 2>/dev/null || true)"
+	fi
+	mark_phase "phase_8_boot"
+fi
+
+if [ "$dry_run" = 1 ]; then
+	info "Dry-run complete. No changes were made to $device."
+	exit 0
+fi
+
+if [ "$no_reboot" = 1 ]; then
+	info "Provisioning staged (--no-reboot). Reboot $device manually, then run:"
+	info "  ./scripts/run.sh provision --device $device --verify-only"
+	exit 0
+fi
+
+info "Rebooting $device into OpenMixPad..."
+d_ssh 'sync && reboot' || true
+
+if [ "${TARGET_WIFI_MODE:-keep}" = "clear" ]; then
+	info "Provisioning complete! Because TARGET_WIFI_MODE=clear, the MixPad will boot into"
+	info "provisioning mode (SoftAP 'MixPad-D1-Recovery' + BLE 'MixPad-D1-Improv')."
+	info "Once you onboard it to your Wi-Fi, run post-boot verification with:"
+	info "  ./scripts/run.sh provision --device root@<NEW_LAN_IP> --verify-only"
+	info "Full log saved to $PROV_LOG_FILE"
+	exit 0
+fi
+
+info "Waiting for $device to go down and come back (up to 2 minutes)..."
+went_down=0
+for _ in $(seq 1 20); do
+	if ! d_ssh true >/dev/null 2>&1; then
+		went_down=1
+		break
+	fi
+	sleep 2
+done
+[ "$went_down" = 1 ] || warn "Device did not drop SSH within 40s; continuing wait..."
+
+came_up=0
+for _ in $(seq 1 60); do
+	if d_ssh true >/dev/null 2>&1; then
+		came_up=1
+		break
+	fi
+	sleep 2
+done
+
+if [ "$came_up" = 0 ]; then
+	warn "$device did not come back at the same IP within 2 minutes."
+	warn "Note: Switching to MAC Client ID (Option 61) may cause DHCP to assign a new IP."
+	show_leases
+	warn "Once you find its new IP, run: ./scripts/run.sh provision --device root@<NEW_IP> --verify-only"
+	exit 0
+fi
+
+# Give services a few seconds after SSH opens to finish starting webd + mixpad_gui.
+sleep 10
+verify_post_boot
+info "Provisioning complete! Log saved to $PROV_LOG_FILE"

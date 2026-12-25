@@ -1,0 +1,115 @@
+#!/bin/sh
+# Takeover payload for a factory-stock Orvibo MixPad D1.
+#
+# Rendered from payload/do_upgrade_oem.in by scripts/build.sh, which injects
+# the user's configured SSH public key and root password hash from .env.
+#
+# orb_start_upgrade (the stock app-OTA handler) untars our package into
+# /tmp/upgrade and runs:  /tmp/upgrade/do_upgrade_oem /tmp/upgrade
+# as root, in normal Linux, with no reboot and no recovery flashing.
+#
+# It does NOT touch /oem applications, the rootfs, or any partition image; it
+# only installs persistent SSH access:
+#   1. Dropbear host keys + authorized_keys under /oem (writable partition).
+#   2. A root password fallback (/oem/shadow.custom).
+#   3. An early-boot starter at /etc/init.d/S50dropbear via the overlay.
+#      It overlays an existing /rom/etc/init.d/S??* name because /etc/init.d/rcS
+#      expands its glob once before S21mountall.sh mounts /overlay. Because stock
+#      S98_lunch_init -> /oem/orb_start.sh later runs `killall -9 dropbear`,
+#      S50dropbear spawns a lightweight 5-second respawn loop so SSH comes right
+#      back after orb_start.sh finishes.
+set -u
+
+LOG=/userdata/takeover.log
+log() { echo "[takeover] $*" | tee -a "$LOG" > /dev/kmsg 2>/dev/null || echo "[takeover] $*"; }
+
+log "do_upgrade_oem starting (arg=${1:-none})"
+
+# Rendered by scripts/build.sh from .env
+PUBKEY='@SSH_PUBKEY@'
+SHADOW_LINE='@SHADOW_LINE@'
+
+# --- 1. persistent auth on /oem --------------------------------------------
+mount -o remount,rw /oem 2>/dev/null || log "warn: could not remount /oem rw"
+
+mkdir -p /oem/dropbear /oem/ssh_keys
+chmod 700 /oem/dropbear /oem/ssh_keys
+
+if [ ! -f /oem/dropbear/dropbear_rsa_host_key ]; then
+  log "generating RSA host key"
+  dropbearkey -t rsa -f /oem/dropbear/dropbear_rsa_host_key >> "$LOG" 2>&1 || log "warn: rsa keygen failed"
+fi
+if [ ! -f /oem/dropbear/dropbear_ecdsa_host_key ]; then
+  log "generating ECDSA host key"
+  dropbearkey -t ecdsa -f /oem/dropbear/dropbear_ecdsa_host_key >> "$LOG" 2>&1 || log "warn: ecdsa keygen failed"
+fi
+
+printf '%s\n' "$PUBKEY" > /oem/ssh_keys/authorized_keys
+chmod 600 /oem/ssh_keys/authorized_keys
+
+printf '%s\n' "$SHADOW_LINE" > /oem/shadow.custom
+chmod 600 /oem/shadow.custom
+
+# --- 2. early-boot SSH starter in the overlay ------------------------------
+mount -o remount,rw /overlay 2>/dev/null || log "warn: could not remount /overlay rw"
+
+cat > /etc/init.d/S50dropbear <<'S50EOF'
+#!/bin/sh
+# Early-boot SSH (takeover bootstrap). Overlays /rom/etc/init.d/S50dropbear so
+# rcS executes it, and respawns Dropbear after stock /oem/orb_start.sh runs
+# `killall -9 dropbear`. Later replaced by mixpad_rea/services/S50dropbear.
+WATCH_PID=/var/run/takeover_dropbear_watch.pid
+DBARGS="-r /oem/dropbear/dropbear_ecdsa_host_key -r /oem/dropbear/dropbear_rsa_host_key"
+
+case "$1" in
+  start|"")
+    # SquashFS /root is read-only: back it with a mode=700 tmpfs so Dropbear
+    # accepts /root/.ssh/authorized_keys (default tmpfs 1777 causes pubkey auth
+    # to be rejected because /root is world-writable).
+    mountpoint -q /root || mount -t tmpfs -o mode=700,size=4M tmpfs /root 2>/dev/null
+    chmod 700 /root
+    mkdir -p /root/.ssh
+    [ -f /oem/ssh_keys/authorized_keys ] && cp /oem/ssh_keys/authorized_keys /root/.ssh/authorized_keys
+    chmod 700 /root/.ssh
+    chmod 600 /root/.ssh/authorized_keys 2>/dev/null
+    # Root password fallback (avoid stacking duplicate bind mounts).
+    if [ -f /oem/shadow.custom ] && grep -q '^root:' /oem/shadow.custom; then
+      mount | grep -q 'on /etc/shadow ' || mount -o bind /oem/shadow.custom /etc/shadow 2>/dev/null
+    fi
+    # Start Dropbear now.
+    pidof dropbear >/dev/null 2>&1 || /usr/sbin/dropbear -p 22 $DBARGS 2>/dev/null
+    # Respawn if stock /oem/orb_start.sh kills dropbear later in boot.
+    if [ -f "$WATCH_PID" ]; then
+      kill "$(cat "$WATCH_PID" 2>/dev/null)" 2>/dev/null
+    fi
+    (
+      while true; do
+        sleep 5
+        pidof dropbear >/dev/null 2>&1 || /usr/sbin/dropbear -p 22 $DBARGS 2>/dev/null
+      done
+    ) </dev/null >/dev/null 2>&1 &
+    echo $! > "$WATCH_PID"
+    ;;
+  stop)
+    if [ -f "$WATCH_PID" ]; then
+      kill "$(cat "$WATCH_PID" 2>/dev/null)" 2>/dev/null
+      rm -f "$WATCH_PID"
+    fi
+    killall dropbear 2>/dev/null
+    ;;
+  restart)
+    "$0" stop; sleep 1; "$0" start
+    ;;
+esac
+S50EOF
+chmod 755 /etc/init.d/S50dropbear
+
+sync
+mount -o remount,ro /overlay 2>/dev/null || log "warn: could not remount /overlay ro"
+
+# --- 3. start SSH right now, so we don't have to wait for a reboot ----------
+/etc/init.d/S50dropbear start >> "$LOG" 2>&1 || log "warn: S50dropbear start failed"
+
+sync
+log "done. SSH should be reachable on port 22."
+exit 0

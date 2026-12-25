@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Interactive setup wizard for mixpad-provisioner.
+#
+# Prepares this machine for stock Orvibo MixPad D1 takeover and one-shot initial
+# provisioning:
+#   1. Initializes the mixpad_rea git submodule (if empty).
+#   2. Walks you through populating .env (Wi-Fi/uplink interfaces, SSID/passphrase,
+#      multiple comma-separated device MACs, SSH key pair, and root password).
+#   3. Runs mixpad_rea/scripts/init.sh so the firmware build container is ready.
+#
+# Usage:
+#   scripts/init.sh [OPTIONS]
+#
+# Options:
+#   --skip-submodule-init   Do not run mixpad_rea/scripts/init.sh (useful when
+#                           only re-running the .env wizard)
+#   --non-interactive       Do not prompt; copy .env.example to .env if missing
+#                           and validate existing .env
+#   -h, --help              Show this help message and exit
+#
+# Examples:
+#   ./scripts/init.sh
+#   ./scripts/init.sh --skip-submodule-init
+#   ./scripts/init.sh --non-interactive
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+
+skip_sub_init=0
+non_interactive=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--skip-submodule-init) skip_sub_init=1 ;;
+		--non-interactive) non_interactive=1 ;;
+		-h|--help) show_help "$0"; exit 0 ;;
+		*) usage_error "$0" "unknown option: $1" ;;
+	esac
+	shift
+done
+
+need_docker
+
+# 1. Ensure mixpad_rea and its nested submodules (e.g. src/go/btproxy) are populated.
+if [ ! -f "$SUBMODULE_DIR/scripts/build.sh" ] || [ ! -f "$SUBMODULE_DIR/src/go/btproxy/go.mod" ]; then
+	info "Initializing mixpad_rea and nested git submodules..."
+	git -C "$PROV_ROOT" submodule update --init --recursive
+fi
+
+# Helper for interactive prompts with a default value.
+prompt_val() {
+	local var_name="$1" label="$2" default_val="$3"
+	local reply=""
+	printf '%s [%s]: ' "$label" "$default_val" >&2
+	IFS= read -r reply || true
+	if [ -z "$reply" ]; then
+		reply="$default_val"
+	fi
+	printf -v "$var_name" '%s' "$reply"
+}
+
+prompt_secret() {
+	local var_name="$1" label="$2" default_val="$3"
+	local reply="" hint="(empty)"
+	[ -n "$default_val" ] && hint="keep current"
+	printf '%s [%s]: ' "$label" "$hint" >&2
+	IFS= read -rs reply || true
+	printf '\n' >&2
+	if [ -z "$reply" ]; then
+		reply="$default_val"
+	fi
+	printf -v "$var_name" '%s' "$reply"
+}
+
+list_wifi_ifaces() {
+	local d
+	for d in /sys/class/net/*/wireless; do
+		[ -d "$d" ] || continue
+		basename "$(dirname "$d")"
+	done
+}
+
+list_other_ifaces() {
+	local d name
+	for d in /sys/class/net/*; do
+		name="$(basename "$d")"
+		[ "$name" = "lo" ] && continue
+		[ -d "$d/wireless" ] && continue
+		case "$name" in docker*|br-*|veth*|virbr*) continue ;; esac
+		printf '%s\n' "$name"
+	done
+}
+
+if [ "$non_interactive" = 1 ]; then
+	if [ ! -f "$ENV_FILE" ]; then
+		cp "$PROV_ROOT/.env.example" "$ENV_FILE"
+		chmod 600 "$ENV_FILE"
+		info "Created $ENV_FILE from .env.example (edit it before running scripts/build.sh)"
+	fi
+	load_env
+	validate_mac_list "${ALLOWED_MACS:-}" || die "invalid MAC address in ALLOWED_MACS"
+	resolve_ssh_keys
+	info ".env validated (SSH key: $SSH_KEY_PATH)"
+else
+	load_env
+
+	printf '\n=== MixPad Provisioner Setup Wizard ===\n' >&2
+	printf 'Press Enter to accept the [default] value.\n\n' >&2
+
+	wifi_list="$(list_wifi_ifaces | paste -sd', ' -)"
+	other_list="$(list_other_ifaces | paste -sd', ' -)"
+	default_wifi="${AP_IFACE:-$(list_wifi_ifaces | head -n1)}"
+	default_wifi="${default_wifi:-wlan0}"
+	default_uplink="${UPLINK_IFACE:-$(list_other_ifaces | head -n1)}"
+
+	[ -n "$wifi_list" ] && printf 'Detected Wi-Fi interfaces: %s\n' "$wifi_list" >&2
+	prompt_val AP_IFACE "SoftAP Wi-Fi interface (AP_IFACE)" "$default_wifi"
+
+	[ -n "$other_list" ] && printf 'Detected wired/other interfaces: %s\n' "$other_list" >&2
+	prompt_val UPLINK_IFACE "Optional host uplink interface for laptop internet (UPLINK_IFACE, blank for none)" "$default_uplink"
+
+	printf '\nSoftAP operating mode:\n' >&2
+	printf '  1) Wi-Fi spoof mode (WIFI_SPOOF_MODE=1) - Impersonate your existing home Wi-Fi\n' >&2
+	printf '     (enables MAC allowlist so only your target MixPad(s) join)\n' >&2
+	printf '  2) Decoy AP mode (WIFI_SPOOF_MODE=0) - Dedicated temporary SSID for factory-new/reset\n' >&2
+	printf '     MixPads (disables MAC allowlist so phones with random MACs can join freely)\n' >&2
+	default_spoof_choice="1"
+	[ "${WIFI_SPOOF_MODE:-1}" = "0" ] && default_spoof_choice="2"
+	spoof_choice=""
+	prompt_val spoof_choice "Choose SoftAP mode (1/2)" "$default_spoof_choice"
+	case "$spoof_choice" in
+		1) WIFI_SPOOF_MODE="1" ;;
+		2) WIFI_SPOOF_MODE="0" ;;
+		*) die "invalid choice: $spoof_choice" ;;
+	esac
+
+	if [ "$WIFI_SPOOF_MODE" = "1" ]; then
+		printf '\nEnter your real home Wi-Fi SSID/passphrase and list target MixPad MAC(s).\n' >&2
+		printf 'Remember to temporarily block those MAC(s) on your main AP during takeover.\n' >&2
+		prompt_val AP_SSID "Home Wi-Fi SSID to impersonate (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
+		prompt_secret AP_PASSPHRASE "Home Wi-Fi WPA2 passphrase (AP_PASSPHRASE)" "${AP_PASSPHRASE:-}"
+		prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
+		while true; do
+			prompt_val ALLOWED_MACS "Allowed MixPad MAC(s), comma-separated (ALLOWED_MACS)" "${ALLOWED_MACS:-}"
+			if validate_mac_list "$ALLOWED_MACS"; then
+				break
+			fi
+			warn "Invalid MAC format — expected XX:XX:XX:XX:XX:XX (comma-separated for multiple devices)."
+		done
+	else
+		printf '\nDedicated decoy AP mode: MAC allowlist will be disabled.\n' >&2
+		prompt_val AP_SSID "Decoy SoftAP SSID (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
+		prompt_secret AP_PASSPHRASE "Decoy SoftAP WPA2 passphrase (AP_PASSPHRASE, blank for open)" "${AP_PASSPHRASE:-}"
+		prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
+		ALLOWED_MACS=""
+	fi
+
+	printf '\nSSH key for Dropbear (must be ECDSA or RSA; Ed25519 is rejected by Dropbear 2019.78):\n' >&2
+	printf '  1) Generate (or reuse) an ECDSA nistp256 key pair in keys/mixpad_ecdsa (Recommended)\n' >&2
+	printf '  2) Use mixpad_rea/mixpad_d1_ecdsa (if present locally)\n' >&2
+	printf '  3) Specify an existing ECDSA/RSA private key path\n' >&2
+	default_key_choice="1"
+	key_choice=""
+	if [ -n "${SSH_KEY_FILE:-}" ] && [ "$SSH_KEY_FILE" != "keys/mixpad_ecdsa" ]; then
+		if [ "$SSH_KEY_FILE" = "mixpad_rea/mixpad_d1_ecdsa" ] && [ -f "$SUBMODULE_DIR/mixpad_d1_ecdsa" ]; then
+			default_key_choice="2"
+		else
+			default_key_choice="3"
+		fi
+	fi
+	prompt_val key_choice "Choose SSH key option (1/2/3)" "$default_key_choice"
+	case "$key_choice" in
+		1)
+			mkdir -p "$PROV_ROOT/keys"
+			chmod 700 "$PROV_ROOT/keys"
+			if [ -f "$PROV_ROOT/keys/mixpad_ecdsa" ]; then
+				warn "keys/mixpad_ecdsa already exists — reusing it"
+			else
+				ssh-keygen -t ecdsa -b 256 -f "$PROV_ROOT/keys/mixpad_ecdsa" -N "" -C "mixpad-provisioner"
+				chmod 600 "$PROV_ROOT/keys/mixpad_ecdsa"
+			fi
+			SSH_KEY_FILE="keys/mixpad_ecdsa"
+			SSH_PUBKEY_FILE="keys/mixpad_ecdsa.pub"
+			;;
+		2)
+			SSH_KEY_FILE="mixpad_rea/mixpad_d1_ecdsa"
+			SSH_PUBKEY_FILE="mixpad_rea/mixpad_d1_ecdsa.pub"
+			;;
+		3)
+			prompt_val SSH_KEY_FILE "Path to ECDSA/RSA private key (SSH_KEY_FILE)" "${SSH_KEY_FILE:-keys/mixpad_ecdsa}"
+			prompt_val SSH_PUBKEY_FILE "Path to matching public key (SSH_PUBKEY_FILE)" "${SSH_PUBKEY_FILE:-${SSH_KEY_FILE}.pub}"
+			;;
+		*)
+			die "invalid choice: $key_choice"
+			;;
+	esac
+
+	prompt_secret ROOT_PASSWORD "Device root password fallback (ROOT_PASSWORD)" "${ROOT_PASSWORD:-mixpad}"
+
+	printf '\nTarget Wi-Fi configuration after full provisioning:\n' >&2
+	printf '  1) keep  - Keep existing Wi-Fi credentials on the device (ideal for known-network impersonation)\n' >&2
+	printf '  2) set   - Write specific target Wi-Fi credentials before final reboot\n' >&2
+	printf '  3) clear - Provision WITHOUT Wi-Fi credentials (boots into SoftAP/BLE Improv onboarding)\n' >&2
+	default_wifi_mode_choice="1"
+	case "${TARGET_WIFI_MODE:-keep}" in
+		set) default_wifi_mode_choice="2" ;;
+		clear) default_wifi_mode_choice="3" ;;
+	esac
+	wifi_mode_choice=""
+	prompt_val wifi_mode_choice "Choose target Wi-Fi mode (1/2/3)" "$default_wifi_mode_choice"
+	case "$wifi_mode_choice" in
+		1)
+			TARGET_WIFI_MODE="keep"
+			TARGET_WIFI_SSID=""
+			TARGET_WIFI_PASSPHRASE=""
+			;;
+		2)
+			TARGET_WIFI_MODE="set"
+			prompt_val TARGET_WIFI_SSID "Target Wi-Fi SSID (TARGET_WIFI_SSID)" "${TARGET_WIFI_SSID:-$AP_SSID}"
+			prompt_secret TARGET_WIFI_PASSPHRASE "Target Wi-Fi passphrase (TARGET_WIFI_PASSPHRASE, blank for open)" "${TARGET_WIFI_PASSPHRASE:-}"
+			[ -n "$TARGET_WIFI_SSID" ] || die "TARGET_WIFI_SSID cannot be empty when TARGET_WIFI_MODE=set"
+			;;
+		3)
+			TARGET_WIFI_MODE="clear"
+			TARGET_WIFI_SSID=""
+			TARGET_WIFI_PASSPHRASE=""
+			;;
+		*)
+			die "invalid choice: $wifi_mode_choice"
+			;;
+	esac
+
+	# Validate keys before writing .env
+	export SSH_KEY_FILE SSH_PUBKEY_FILE
+	resolve_ssh_keys
+
+	umask 077
+	cat > "$ENV_FILE" <<EOF
+# Generated by scripts/init.sh on $(_ts). Do not commit (.gitignore excludes .env).
+
+# --- SoftAP & Networking ---
+AP_IFACE=$AP_IFACE
+WIFI_SPOOF_MODE=$WIFI_SPOOF_MODE
+AP_SSID=$AP_SSID
+AP_PASSPHRASE=$AP_PASSPHRASE
+AP_CHANNEL=$AP_CHANNEL
+ALLOWED_MACS=$ALLOWED_MACS
+SERVER_IP=${SERVER_IP:-10.201.126.1}
+DHCP_START=${DHCP_START:-10.201.126.50}
+DHCP_END=${DHCP_END:-10.201.126.150}
+SPOOF_DOMAINS=${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}
+UPSTREAM_DNS=${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}
+UPLINK_IFACE=$UPLINK_IFACE
+
+# --- OTA API ---
+PACKAGE_NAME=${PACKAGE_NAME:-HomeAI_OS_takeover_OTA.tar.gz}
+OFFER_VERSION=${OFFER_VERSION:-9.9.9.999}
+REMIND_TYPE=${REMIND_TYPE:-1}
+API_PORT=${API_PORT:-80}
+
+# --- SSH Credentials (used by both takeover payload and full provisioning) ---
+SSH_KEY_FILE=$SSH_KEY_FILE
+SSH_PUBKEY_FILE=$SSH_PUBKEY_FILE
+ROOT_PASSWORD=$ROOT_PASSWORD
+
+# --- Target Wi-Fi Credentials after Provisioning ---
+TARGET_WIFI_MODE=$TARGET_WIFI_MODE
+TARGET_WIFI_SSID=$TARGET_WIFI_SSID
+TARGET_WIFI_PASSPHRASE=$TARGET_WIFI_PASSPHRASE
+EOF
+	chmod 600 "$ENV_FILE"
+	info "Wrote $ENV_FILE (mode 600)"
+fi
+
+if [ "$skip_sub_init" = 0 ]; then
+	init_log build "init.sh"
+	info "Initializing mixpad_rea build environment (mixpad_rea/scripts/init.sh)..."
+	"$SUBMODULE_DIR/scripts/init.sh"
+fi
+
+info "Init complete. Next step: ./scripts/build.sh"
