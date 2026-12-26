@@ -80,12 +80,16 @@ What `provision` does (power-loss-safe, resumable):
    policy `org.mixpad.conf`, and `provisioning_success.wav`).
 7. **Applies the `full` update package** via `mixpad_updater apply --no-services --no-reboot`
    (writes `/userdata/update-manifest.json` so all 40 components verify clean from boot 1).
-8. **Arms `S98_lunch_init` and `/etc/power-key.sh`**, applies `TARGET_WIFI_MODE` (`keep`,
+8. **Replaces U-Boot & Linux kernel boot splashes** (`logo.bmp` + `logo_kernel.bmp` from
+   `mixpad_rea/assets/screens/`), preserving the device's own `rk-kernel.dtb` in
+   `/dev/block/by-name/boot` (sector 3219, read-back SHA-256 verified; skip with
+   `--skip-splash`, or run standalone via `./scripts/run.sh splash --device root@<IP>`).
+9. **Arms `S98_lunch_init` and `/etc/power-key.sh`**, applies `TARGET_WIFI_MODE` (`keep`,
    `set`, or `clear` — so you can preserve existing Wi-Fi, pre-seed target credentials, or
    boot cleanly into SoftAP/BLE Improv onboarding without Wi-Fi credentials), verifies
    SHA-256 checksums, locks `/overlay` and `/oem` read-only, and reboots into OpenMixPad.
-9. **Runs post-boot verification** (`mixpad_updater verify-installed`, single `syslogd`,
-   `S50dropbear`, `:8080/healthz`, `mixpad_gui`, disk/RAM/BT checks).
+10. **Runs post-boot verification** (`mixpad_updater verify-installed`, single `syslogd`,
+    `S50dropbear`, `:8080/healthz`, `mixpad_gui`, disk/RAM/BT checks).
 
 ### 3. Resume or safe restart after an interruption
 - **Interrupted mid-way (Ctrl-C, Wi-Fi drop, power loss)?** Simply re-run the same command:

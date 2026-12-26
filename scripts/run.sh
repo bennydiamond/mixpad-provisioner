@@ -14,8 +14,9 @@
 #   status                     Show container status, DHCP leases, and OTA logs
 #   logs [softap|api]          Follow container logs
 #   provision [OPTIONS]        Convert a stock-with-SSH MixPad to full OpenMixPad
+#   splash [OPTIONS]           Replace U-Boot & Linux boot splashes on an already-provisioned MixPad
 #
-# Provision options:
+# Provision / splash options:
 #   --device USER@HOST         Target device (e.g. root@10.201.126.83). If omitted,
 #                              lists active DHCP leases from takeover-softap.
 #   --identity FILE            SSH private key (default: SSH_KEY_FILE in .env)
@@ -25,14 +26,16 @@
 #   --restart                  Wipe partial provisioning state and restart from Phase 1
 #                              (NEVER touches SSH keys, shadow.custom, S50dropbear, or Wi-Fi)
 #   --skip-backup              Skip pre-modification partition backup (not recommended)
+#   --skip-splash              Skip replacing U-Boot and Linux kernel boot splash bitmaps
 #   --verify-only              Only run post-boot verification against --device
 #   -h, --help                 Show this help message and exit
 #
 # Resumability & safety:
 #   - Phase 1 locks in persistent SSH (S50dropbear + keys) and verifies key auth
 #     before any destructive step. SSH is never disrupted by later phases.
-#   - Phase 2 streams a full backup of /oem, /userdata, /orb_data, and /overlay/upper
-#     to backups/<mac>-<timestamp>/ on this laptop before any partition is modified.
+#   - Phase 2 streams a full backup of /oem, /userdata, /orb_data, /overlay/upper,
+#     and /dev/block/by-name/boot RSCE resource image to backups/<mac>-<timestamp>/
+#     on this laptop before any partition is modified.
 #   - Completed phases are recorded in /userdata/.provision_state so re-running
 #     after an interruption resumes cleanly from the last incomplete phase.
 #
@@ -41,6 +44,7 @@
 #   ./scripts/run.sh status
 #   ./scripts/run.sh provision --device root@10.201.126.83 --dry-run
 #   ./scripts/run.sh provision --device root@10.201.126.83 --yes
+#   ./scripts/run.sh splash --device root@192.168.0.151 --yes
 #   ./scripts/run.sh provision --device root@192.168.1.231 --verify-only
 #   ./scripts/run.sh down --restore-wifi
 set -euo pipefail
@@ -52,7 +56,7 @@ set -euo pipefail
 cmd="$1"; shift
 case "$cmd" in
 	-h|--help) show_help "$0"; exit 0 ;;
-	up|down|status|logs|provision) ;;
+	up|down|status|logs|provision|splash) ;;
 	*) usage_error "$0" "unknown command: $cmd" ;;
 esac
 
@@ -173,7 +177,7 @@ if [ "$cmd" = "logs" ]; then
 fi
 
 # ============================================================================
-# Subcommand: provision
+# Subcommands: provision / splash
 # ============================================================================
 device=""
 identity_override=""
@@ -182,6 +186,7 @@ assume_yes=0
 no_reboot=0
 restart_mode=0
 skip_backup=0
+skip_splash=0
 verify_only=0
 
 while [ $# -gt 0 ]; do
@@ -197,9 +202,10 @@ while [ $# -gt 0 ]; do
 		--no-reboot) no_reboot=1 ;;
 		--restart) restart_mode=1 ;;
 		--skip-backup) skip_backup=1 ;;
+		--skip-splash) skip_splash=1 ;;
 		--verify-only) verify_only=1 ;;
 		-h|--help) show_help "$0"; exit 0 ;;
-		*) usage_error "$0" "unknown option for 'provision': $1" ;;
+		*) usage_error "$0" "unknown option for '$cmd': $1" ;;
 	esac
 	shift
 done
@@ -217,7 +223,7 @@ if [ -n "$identity_override" ]; then
 fi
 resolve_ssh_keys
 
-init_log run "provision --device $device dry_run=$dry_run no_reboot=$no_reboot restart=$restart_mode verify_only=$verify_only"
+init_log run "$cmd --device $device dry_run=$dry_run no_reboot=$no_reboot restart=$restart_mode skip_splash=$skip_splash verify_only=$verify_only"
 
 SSH_OPTS=(-o "ForwardX11=no" -o "BatchMode=yes" -o "StrictHostKeyChecking=no" -o "UserKnownHostsFile=/dev/null" -o "LogLevel=ERROR" -o "ConnectTimeout=8" -i "$SSH_KEY_PATH")
 STATE_FILE="/userdata/.provision_state"
@@ -291,6 +297,72 @@ verify_post_boot() {
 REMOTE
 	info "Post-boot verification complete."
 }
+
+replace_boot_splash() {
+	local uboot_bmp="$SUBMODULE_DIR/assets/screens/logo.bmp"
+	local kernel_bmp="$SUBMODULE_DIR/assets/screens/logo_kernel.bmp"
+	local repacker="$PROV_ROOT/scripts/repack-splash.py"
+	[ -f "$uboot_bmp" ]  || die "missing U-Boot splash bitmap: $uboot_bmp"
+	[ -f "$kernel_bmp" ] || die "missing Linux kernel splash bitmap: $kernel_bmp"
+	[ -f "$repacker" ]   || die "missing splash repacker: $repacker"
+	need_cmd python3
+
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] verify RSCE magic at /dev/block/by-name/boot offset 3219, repack rk-kernel.dtb + logo.bmp + logo_kernel.bmp (112640 B), flash with conv=notrunc,fsync, and read-back SHA-256 verify"
+		return 0
+	fi
+
+	local tmpdir
+	tmpdir="$(mktemp -d)"
+	# shellcheck disable=SC2064
+	trap "rm -rf '$tmpdir'" RETURN
+
+	local magic
+	magic="$(d_ssh 'dd if=/dev/block/by-name/boot bs=2048 skip=3219 count=1 2>/dev/null | head -c 4')"
+	[ "$magic" = "RSCE" ] || die "expected RSCE magic at /dev/block/by-name/boot sector 3219, got '$magic' — aborting splash flash"
+
+	info "  Extracting device's RSCE resource image (preserving its own rk-kernel.dtb)..."
+	d_ssh 'dd if=/dev/block/by-name/boot bs=2048 skip=3219 count=55 2>/dev/null' > "$tmpdir/orig_resource.img"
+	[ "$(wc -c < "$tmpdir/orig_resource.img")" -eq 112640 ] || die "unexpected orig_resource.img size"
+
+	# Save a backup copy if standalone 'splash' command was called.
+	if [ "$cmd" = "splash" ]; then
+		local dev_mac bkp_dir
+		dev_mac="$(d_ssh 'cat /sys/class/net/wlan0/address 2>/dev/null || echo unknown' | tr -d ':\r\n')"
+		bkp_dir="$PROV_ROOT/backups/${dev_mac}-splash-$(date -u '+%Y%m%d-%H%M%S')"
+		mkdir -p "$bkp_dir"
+		cp "$tmpdir/orig_resource.img" "$bkp_dir/boot_resource.img"
+		info "  Saved original boot_resource.img to $bkp_dir/boot_resource.img"
+	fi
+
+	python3 "$repacker" "$tmpdir/orig_resource.img" "$uboot_bmp" "$kernel_bmp" "$tmpdir/new_resource.img"
+	local expected_sha
+	expected_sha="$(sha256sum "$tmpdir/new_resource.img" | awk '{print $1}')"
+
+	info "  Flashing repacked RSCE image to /dev/block/by-name/boot (seek=3219, conv=notrunc,fsync)..."
+	d_ssh 'dd of=/dev/block/by-name/boot bs=2048 seek=3219 conv=notrunc,fsync 2>/dev/null && sync' < "$tmpdir/new_resource.img"
+
+	info "  Reading back /dev/block/by-name/boot to verify SHA-256..."
+	local actual_sha
+	actual_sha="$(d_ssh 'dd if=/dev/block/by-name/boot bs=2048 skip=3219 count=55 2>/dev/null' | sha256sum | awk '{print $1}')"
+	[ "$actual_sha" = "$expected_sha" ] || die "boot splash read-back SHA-256 mismatch (expected $expected_sha, got $actual_sha)"
+	info "  Boot splash verified (U-Boot logo.bmp + Linux logo_kernel.bmp, sha256=${actual_sha:0:16}...)."
+}
+
+if [ "$cmd" = "splash" ]; then
+	if [ "$dry_run" = 0 ] && [ "$assume_yes" = 0 ]; then
+		printf '\nThis will replace U-Boot and Linux kernel boot splashes in /dev/block/by-name/boot on %s.\n' "$device" >&2
+		printf 'Continue? [y/N]: ' >&2
+		IFS= read -r ans || true
+		case "$ans" in
+			y|Y|yes|YES) ;;
+			*) info "Aborted by user."; exit 0 ;;
+		esac
+	fi
+	replace_boot_splash
+	info "Done. Reboot $device to see the new U-Boot and Linux boot splash screens."
+	exit 0
+fi
 
 if [ "$verify_only" = 1 ]; then
 	verify_post_boot
@@ -441,7 +513,14 @@ else
 			sz="$(du -h "$bkp_dir/${name}.tar.gz" | awk '{print $1}')"
 			info "  Saved ${name}.tar.gz ($sz)"
 		done
-		(cd "$bkp_dir" && sha256sum ./*.tar.gz > SHA256SUMS)
+		info "  Backing up /dev/block/by-name/boot RSCE resource image -> boot_resource.img ..."
+		d_ssh 'dd if=/dev/block/by-name/boot bs=2048 skip=3219 count=55 2>/dev/null' > "$bkp_dir/boot_resource.img"
+		if [ "$(head -c 4 "$bkp_dir/boot_resource.img" 2>/dev/null)" = "RSCE" ] && [ "$(wc -c < "$bkp_dir/boot_resource.img")" -eq 112640 ]; then
+			info "  Saved boot_resource.img (112640 B, RSCE verified)"
+		else
+			warn "  boot_resource.img did not start with RSCE magic (saved raw slice anyway)"
+		fi
+		(cd "$bkp_dir" && sha256sum ./*.tar.gz ./boot_resource.img > SHA256SUMS)
 		cat > "$bkp_dir/RESTORE.txt" <<EOF
 Pre-provisioning stock backup captured $(_ts) from $device (MAC $dev_mac).
 Archives:
@@ -449,6 +528,7 @@ Archives:
   userdata.tar.gz       (/userdata)
   orb_data.tar.gz       (/orb_data)
   overlay_upper.tar.gz  (/overlay/upper)
+  boot_resource.img     (/dev/block/by-name/boot sector 3219, 55 blocks = 112640 B)
 
 To revert a device to stock over SSH (while S50dropbear keeps SSH alive):
   1. Remount /oem and /overlay read-write on the device:
@@ -458,6 +538,7 @@ To revert a device to stock over SSH (while S50dropbear keeps SSH alive):
        ssh -i <key> root@<IP> 'tar -C / -xzf -' < userdata.tar.gz
        ssh -i <key> root@<IP> 'tar -C / -xzf -' < orb_data.tar.gz
        ssh -i <key> root@<IP> 'tar -C / -xzf -' < overlay_upper.tar.gz
+       ssh -i <key> root@<IP> 'dd of=/dev/block/by-name/boot bs=2048 seek=3219 conv=notrunc,fsync' < boot_resource.img
   3. sync && mount -o remount,ro /overlay && mount -o remount,ro /oem && reboot
 EOF
 		info "Full pre-modification backup verified in $bkp_dir"
@@ -641,6 +722,19 @@ else
 		"
 	fi
 	mark_phase "phase_7_full"
+fi
+
+# ============================================================================
+# Phase 7b: Replace U-Boot & Linux kernel boot splashes in boot partition
+# ============================================================================
+if [ "$skip_splash" = 1 ]; then
+	warn "[Boot Splash] Skipping U-Boot & Linux boot splash replacement (--skip-splash)."
+elif phase_done "phase_7b_splash"; then
+	info "[Boot Splash] U-Boot & Linux boot splashes already replaced (skipping)."
+else
+	info "[Boot Splash] Replacing U-Boot (logo.bmp) and Linux (logo_kernel.bmp) boot splashes..."
+	replace_boot_splash
+	mark_phase "phase_7b_splash"
 fi
 
 # ============================================================================
