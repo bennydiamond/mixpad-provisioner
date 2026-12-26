@@ -230,6 +230,20 @@ else
 			;;
 	esac
 
+	printf '\nBoot splash replacement (OPTIONAL — POTENTIALLY DANGEROUS):\n' >&2
+	printf '  WARNING: Replacing U-Boot and Linux kernel boot splashes writes directly to\n' >&2
+	printf '  the raw /dev/block/by-name/boot partition. Although RSCE headers and SHA-256\n' >&2
+	printf '  read-back are verified, a power loss mid-flash or an unexpected boot layout\n' >&2
+	printf '  could brick the device (requiring Rockchip Maskrom USB recovery).\n' >&2
+	default_splash_ans="N"
+	[ "${REPLACE_BOOT_SPLASH:-0}" = "1" ] && default_splash_ans="Y"
+	splash_ans=""
+	prompt_val splash_ans "Replace U-Boot & Linux boot splashes during provisioning? (y/N)" "$default_splash_ans"
+	case "$splash_ans" in
+		y|Y|yes|YES|1) REPLACE_BOOT_SPLASH="1" ;;
+		*) REPLACE_BOOT_SPLASH="0" ;;
+	esac
+
 	# Validate keys before writing .env
 	export SSH_KEY_FILE SSH_PUBKEY_FILE
 	resolve_ssh_keys
@@ -267,6 +281,9 @@ ROOT_PASSWORD=$ROOT_PASSWORD
 TARGET_WIFI_MODE=$TARGET_WIFI_MODE
 TARGET_WIFI_SSID=$TARGET_WIFI_SSID
 TARGET_WIFI_PASSPHRASE=$TARGET_WIFI_PASSPHRASE
+
+# --- Boot Splash Replacement (0 = skip [safest], 1 = flash /dev/block/by-name/boot) ---
+REPLACE_BOOT_SPLASH=$REPLACE_BOOT_SPLASH
 EOF
 	chmod 600 "$ENV_FILE"
 	info "Wrote $ENV_FILE (mode 600)"

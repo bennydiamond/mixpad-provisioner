@@ -80,10 +80,12 @@ What `provision` does (power-loss-safe, resumable):
    policy `org.mixpad.conf`, and `provisioning_success.wav`).
 7. **Applies the `full` update package** via `mixpad_updater apply --no-services --no-reboot`
    (writes `/userdata/update-manifest.json` so all 40 components verify clean from boot 1).
-8. **Replaces U-Boot & Linux kernel boot splashes** (`logo.bmp` + `logo_kernel.bmp` from
-   `mixpad_rea/assets/screens/`), preserving the device's own `rk-kernel.dtb` in
-   `/dev/block/by-name/boot` (sector 3219, read-back SHA-256 verified; skip with
-   `--skip-splash`, or run standalone via `./scripts/run.sh splash --device root@<IP>`).
+8. **Optionally replaces U-Boot & Linux kernel boot splashes** (`REPLACE_BOOT_SPLASH=1` in
+   `.env` or `--with-splash`; **off by default** because writing to `/dev/block/by-name/boot`
+   is potentially dangerous and a power loss or incompatible layout could brick the device,
+   requiring Rockchip Maskrom USB recovery). Preserves the device's own `rk-kernel.dtb`,
+   flashes with `conv=notrunc,fsync`, and verifies read-back SHA-256. Can also be run
+   standalone via `./scripts/run.sh splash --device root@<IP>`.
 9. **Arms `S98_lunch_init` and `/etc/power-key.sh`**, applies `TARGET_WIFI_MODE` (`keep`,
    `set`, or `clear` — so you can preserve existing Wi-Fi, pre-seed target credentials, or
    boot cleanly into SoftAP/BLE Improv onboarding without Wi-Fi credentials), verifies

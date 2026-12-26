@@ -26,6 +26,7 @@
 #   --restart                  Wipe partial provisioning state and restart from Phase 1
 #                              (NEVER touches SSH keys, shadow.custom, S50dropbear, or Wi-Fi)
 #   --skip-backup              Skip pre-modification partition backup (not recommended)
+#   --with-splash              Enable U-Boot & Linux boot splash flash (overrides REPLACE_BOOT_SPLASH=0)
 #   --skip-splash              Skip replacing U-Boot and Linux kernel boot splash bitmaps
 #   --verify-only              Only run post-boot verification against --device
 #   -h, --help                 Show this help message and exit
@@ -186,6 +187,7 @@ assume_yes=0
 no_reboot=0
 restart_mode=0
 skip_backup=0
+with_splash=0
 skip_splash=0
 verify_only=0
 
@@ -202,6 +204,7 @@ while [ $# -gt 0 ]; do
 		--no-reboot) no_reboot=1 ;;
 		--restart) restart_mode=1 ;;
 		--skip-backup) skip_backup=1 ;;
+		--with-splash) with_splash=1 ;;
 		--skip-splash) skip_splash=1 ;;
 		--verify-only) verify_only=1 ;;
 		-h|--help) show_help "$0"; exit 0 ;;
@@ -351,7 +354,9 @@ replace_boot_splash() {
 
 if [ "$cmd" = "splash" ]; then
 	if [ "$dry_run" = 0 ] && [ "$assume_yes" = 0 ]; then
-		printf '\nThis will replace U-Boot and Linux kernel boot splashes in /dev/block/by-name/boot on %s.\n' "$device" >&2
+		printf '\nWARNING: This writes directly to /dev/block/by-name/boot on %s to replace\n' "$device" >&2
+		printf 'the U-Boot and Linux kernel boot splashes. A power loss mid-flash or unexpected\n' >&2
+		printf 'boot layout could brick the device (requiring Rockchip Maskrom USB recovery).\n' >&2
 		printf 'Continue? [y/N]: ' >&2
 		IFS= read -r ans || true
 		case "$ans" in
@@ -725,10 +730,14 @@ else
 fi
 
 # ============================================================================
-# Phase 7b: Replace U-Boot & Linux kernel boot splashes in boot partition
+# Phase 7b: Replace U-Boot & Linux kernel boot splashes (opt-in via .env or --with-splash)
 # ============================================================================
-if [ "$skip_splash" = 1 ]; then
-	warn "[Boot Splash] Skipping U-Boot & Linux boot splash replacement (--skip-splash)."
+do_splash="${REPLACE_BOOT_SPLASH:-0}"
+[ "$with_splash" = 1 ] && do_splash="1"
+[ "$skip_splash" = 1 ] && do_splash="0"
+
+if [ "$do_splash" != "1" ]; then
+	info "[Boot Splash] Skipped (REPLACE_BOOT_SPLASH=0; set REPLACE_BOOT_SPLASH=1 or pass --with-splash to enable)."
 elif phase_done "phase_7b_splash"; then
 	info "[Boot Splash] U-Boot & Linux boot splashes already replaced (skipping)."
 else
