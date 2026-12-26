@@ -2,9 +2,9 @@
 
 Standalone, disposable toolkit to take over one or more **factory-stock** Orvibo MixPad D1
 devices over Wi-Fi (no serial console or enclosure opening required) and convert them in a
-single pass to the full OpenMixPad firmware from the [`mixpad_rea`](mixpad_rea/) submodule.
+single pass to the full OpenMixPad firmware from the [`openmixpad-fw-d1`](openmixpad-fw-d1/) submodule.
 
-Once your MixPad(s) are provisioned, you no longer need this repository — use `mixpad_rea`
+Once your MixPad(s) are provisioned, you no longer need this repository — use `openmixpad-fw-d1`
 directly for ongoing updates.
 
 > [!IMPORTANT]
@@ -24,15 +24,15 @@ directly for ongoing updates.
 ## Quick Start
 
 ```bash
-# 1. Clone with the mixpad_rea submodule
+# 1. Clone with the openmixpad-fw-d1 submodule
 git clone --recurse-submodules https://github.com/bennydiamond/mixpad-provisioner.git
 cd mixpad-provisioner
 
 # 2. Interactive setup wizard: configures .env (SSID, multiple ALLOWED_MACS,
-#    custom SSH key & root password) and initializes mixpad_rea's build container
+#    custom SSH key & root password) and initializes openmixpad-fw-d1's build container
 ./scripts/init.sh
 
-# 3. Build everything: mixpad_rea full update package + recovery suite,
+# 3. Build everything: openmixpad-fw-d1 full update package + recovery suite,
 #    customized takeover OTA archive, and Docker images
 ./scripts/build.sh
 
@@ -129,4 +129,4 @@ redacted):
 Free for noncommercial use: personal, hobby, research and noncommercial organizations. This repository's own
 work, including the takeover tooling, is licensed under the
 [PolyForm Noncommercial License 1.0.0](LICENSE.md); commercial use needs a separate license from the copyright
-holder. This is not an open-source license. The `mixpad_rea` submodule carries its own license and notices.
+holder. This is not an open-source license. The `openmixpad-fw-d1` submodule carries its own license and notices.

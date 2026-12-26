@@ -57,7 +57,7 @@ cat > /etc/init.d/S50dropbear <<'S50EOF'
 #!/bin/sh
 # Early-boot SSH (takeover bootstrap). Overlays /rom/etc/init.d/S50dropbear so
 # rcS executes it, and respawns Dropbear after stock /oem/orb_start.sh runs
-# `killall -9 dropbear`. Later replaced by mixpad_rea/services/S50dropbear.
+# `killall -9 dropbear`. Later replaced by openmixpad-fw-d1/services/S50dropbear.
 WATCH_PID=/var/run/takeover_dropbear_watch.pid
 DBARGS="-r /oem/dropbear/dropbear_ecdsa_host_key -r /oem/dropbear/dropbear_rsa_host_key"
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds everything needed for stock MixPad D1 takeover and initial provisioning:
 #   1. Builds the full firmware update package + recovery suite inside the
-#      mixpad_rea submodule (mixpad_rea/scripts/build.sh full).
+#      openmixpad-fw-d1 submodule (openmixpad-fw-d1/scripts/build.sh full).
 #   2. Renders payload/do_upgrade_oem with your SSH public key and hashed root
 #      password from .env, and packs packages/HomeAI_OS_takeover_OTA.tar.gz.
 #   3. Builds the softap and api Docker images (docker compose build).
@@ -12,11 +12,11 @@
 #   scripts/build.sh [OPTIONS]
 #
 # Options:
-#   --takeover-only    Skip building mixpad_rea firmware; only rebuild the
+#   --takeover-only    Skip building openmixpad-fw-d1 firmware; only rebuild the
 #                      takeover OTA archive and Docker images
-#   --firmware-only    Only build mixpad_rea full update package + recovery suite
+#   --firmware-only    Only build openmixpad-fw-d1 full update package + recovery suite
 #   --no-cache         Pass --no-cache to docker compose build
-#   --version VER      Pass --version VER to mixpad_rea/scripts/build.sh full
+#   --version VER      Pass --version VER to openmixpad-fw-d1/scripts/build.sh full
 #   -h, --help         Show this help message and exit
 #
 # Examples:
@@ -52,13 +52,13 @@ need_docker
 require_env
 resolve_ssh_keys
 
-[ -f "$SUBMODULE_DIR/scripts/build.sh" ] || die "mixpad_rea submodule not initialized — run ./scripts/init.sh first"
+[ -f "$SUBMODULE_DIR/scripts/build.sh" ] || die "openmixpad-fw-d1 submodule not initialized — run ./scripts/init.sh first"
 
 init_log build "$*"
 
-# --- 1. Build mixpad_rea full update package + recovery suite ----------------
+# --- 1. Build openmixpad-fw-d1 full update package + recovery suite ----------------
 if [ "$takeover_only" = 0 ]; then
-	info "Step 1/3: Building mixpad_rea full update package and recovery suite..."
+	info "Step 1/3: Building openmixpad-fw-d1 full update package and recovery suite..."
 	if [ -n "$fw_version" ]; then
 		"$SUBMODULE_DIR/scripts/build.sh" native go full --version "$fw_version"
 	else

@@ -3,16 +3,16 @@
 #
 # Prepares this machine for stock Orvibo MixPad D1 takeover and one-shot initial
 # provisioning:
-#   1. Initializes the mixpad_rea git submodule (if empty).
+#   1. Initializes the openmixpad-fw-d1 git submodule (if empty).
 #   2. Walks you through populating .env (Wi-Fi/uplink interfaces, SSID/passphrase,
 #      multiple comma-separated device MACs, SSH key pair, and root password).
-#   3. Runs mixpad_rea/scripts/init.sh so the firmware build container is ready.
+#   3. Runs openmixpad-fw-d1/scripts/init.sh so the firmware build container is ready.
 #
 # Usage:
 #   scripts/init.sh [OPTIONS]
 #
 # Options:
-#   --skip-submodule-init   Do not run mixpad_rea/scripts/init.sh (useful when
+#   --skip-submodule-init   Do not run openmixpad-fw-d1/scripts/init.sh (useful when
 #                           only re-running the .env wizard)
 #   --non-interactive       Do not prompt; copy .env.example to .env if missing
 #                           and validate existing .env
@@ -41,9 +41,9 @@ done
 
 need_docker
 
-# 1. Ensure mixpad_rea and its nested submodules (e.g. src/go/btproxy) are populated.
+# 1. Ensure openmixpad-fw-d1 and its nested submodules (e.g. src/go/btproxy) are populated.
 if [ ! -f "$SUBMODULE_DIR/scripts/build.sh" ] || [ ! -f "$SUBMODULE_DIR/src/go/btproxy/go.mod" ]; then
-	info "Initializing mixpad_rea and nested git submodules..."
+	info "Initializing openmixpad-fw-d1 and nested git submodules..."
 	git -C "$PROV_ROOT" submodule update --init --recursive
 fi
 
@@ -159,12 +159,12 @@ else
 
 	printf '\nSSH key for Dropbear (must be ECDSA or RSA; Ed25519 is rejected by Dropbear 2019.78):\n' >&2
 	printf '  1) Generate (or reuse) an ECDSA nistp256 key pair in keys/mixpad_ecdsa (Recommended)\n' >&2
-	printf '  2) Use mixpad_rea/mixpad_d1_ecdsa (if present locally)\n' >&2
+	printf '  2) Use openmixpad-fw-d1/mixpad_d1_ecdsa (if present locally)\n' >&2
 	printf '  3) Specify an existing ECDSA/RSA private key path\n' >&2
 	default_key_choice="1"
 	key_choice=""
 	if [ -n "${SSH_KEY_FILE:-}" ] && [ "$SSH_KEY_FILE" != "keys/mixpad_ecdsa" ]; then
-		if [ "$SSH_KEY_FILE" = "mixpad_rea/mixpad_d1_ecdsa" ] && [ -f "$SUBMODULE_DIR/mixpad_d1_ecdsa" ]; then
+		if [ "$SSH_KEY_FILE" = "openmixpad-fw-d1/mixpad_d1_ecdsa" ] && [ -f "$SUBMODULE_DIR/mixpad_d1_ecdsa" ]; then
 			default_key_choice="2"
 		else
 			default_key_choice="3"
@@ -185,8 +185,8 @@ else
 			SSH_PUBKEY_FILE="keys/mixpad_ecdsa.pub"
 			;;
 		2)
-			SSH_KEY_FILE="mixpad_rea/mixpad_d1_ecdsa"
-			SSH_PUBKEY_FILE="mixpad_rea/mixpad_d1_ecdsa.pub"
+			SSH_KEY_FILE="openmixpad-fw-d1/mixpad_d1_ecdsa"
+			SSH_PUBKEY_FILE="openmixpad-fw-d1/mixpad_d1_ecdsa.pub"
 			;;
 		3)
 			prompt_val SSH_KEY_FILE "Path to ECDSA/RSA private key (SSH_KEY_FILE)" "${SSH_KEY_FILE:-keys/mixpad_ecdsa}"
@@ -293,7 +293,7 @@ fi
 
 if [ "$skip_sub_init" = 0 ]; then
 	init_log build "init.sh"
-	info "Initializing mixpad_rea build environment (mixpad_rea/scripts/init.sh)..."
+	info "Initializing openmixpad-fw-d1 build environment (openmixpad-fw-d1/scripts/init.sh)..."
 	"$SUBMODULE_DIR/scripts/init.sh"
 fi
 

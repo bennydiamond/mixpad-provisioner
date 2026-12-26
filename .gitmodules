@@ -1,4 +1,4 @@
-[submodule "mixpad_rea"]
-	path = mixpad_rea
-	url = https://github.com/bennydiamond/mixpad_rea.git
+[submodule "openmixpad-fw-d1"]
+	path = openmixpad-fw-d1
+	url = https://github.com/bennydiamond/openmixpad-fw-d1.git
 	branch = main

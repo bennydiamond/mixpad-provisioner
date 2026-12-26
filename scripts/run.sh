@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the stock MixPad D1 takeover softAP/OTA stack and performs one-shot full
-# provisioning from the mixpad_rea submodule.
+# provisioning from the openmixpad-fw-d1 submodule.
 #
 # All output and failure diagnostics are written to logs/run.log (secrets are
 # never logged) so the log can be shared for troubleshooting.

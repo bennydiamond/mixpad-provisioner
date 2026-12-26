@@ -3,7 +3,7 @@
 # Sourced, not executed directly.
 
 PROV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SUBMODULE_DIR="$PROV_ROOT/mixpad_rea"
+SUBMODULE_DIR="$PROV_ROOT/openmixpad-fw-d1"
 ENV_FILE="$PROV_ROOT/.env"
 LOG_DIR="$PROV_ROOT/logs"
 
@@ -79,10 +79,10 @@ resolve_path() {
 	esac
 }
 
-# Resolve SSH private/public key paths from .env (falling back to mixpad_rea default).
+# Resolve SSH private/public key paths from .env (falling back to openmixpad-fw-d1 default).
 # Validates that the public key is ECDSA or RSA (Dropbear 2019.78 rejects Ed25519).
 resolve_ssh_keys() {
-	local key="${SSH_KEY_FILE:-mixpad_rea/mixpad_d1_ecdsa}"
+	local key="${SSH_KEY_FILE:-openmixpad-fw-d1/mixpad_d1_ecdsa}"
 	SSH_KEY_PATH="$(resolve_path "$key")"
 	if [ -n "${SSH_PUBKEY_FILE:-}" ]; then
 		SSH_PUBKEY_PATH="$(resolve_path "$SSH_PUBKEY_FILE")"
