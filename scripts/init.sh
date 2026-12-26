@@ -105,6 +105,8 @@ else
 	load_env
 
 	printf '\n=== MixPad Provisioner Setup Wizard ===\n' >&2
+	printf 'IMPORTANT: Update your stock MixPad D1 to the latest official Orvibo firmware\n' >&2
+	printf 'before attempting takeover or provisioning with this tool.\n' >&2
 	printf 'Press Enter to accept the [default] value.\n\n' >&2
 
 	wifi_list="$(list_wifi_ifaces | paste -sd', ' -)"

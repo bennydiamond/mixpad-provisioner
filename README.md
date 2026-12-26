@@ -7,6 +7,13 @@ single pass to the full OpenMixPad firmware from the [`mixpad_rea`](mixpad_rea/)
 Once your MixPad(s) are provisioned, you no longer need this repository — use `mixpad_rea`
 directly for ongoing updates.
 
+> [!IMPORTANT]
+> **Update to the latest official Orvibo firmware first!** Before attempting takeover or
+> provisioning with this tool, update your stock MixPad D1 to the latest official Orvibo
+> release (Linux 4.4.194 / HomeAI OS 4.1.6.x). Older stock firmware versions may have
+> different partition layouts, older libraries, or different boot scripts that have not been
+> tested with this tool.
+
 ## Prerequisites
 
 - Linux laptop with Docker + Compose plugin (`docker compose`)
