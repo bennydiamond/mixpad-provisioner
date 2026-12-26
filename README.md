@@ -18,7 +18,7 @@ directly for ongoing updates.
 
 ```bash
 # 1. Clone with the mixpad_rea submodule
-git clone --recurse-submodules <REPO_URL> mixpad-provisioner
+git clone --recurse-submodules git@github.com:bennydiamond/mixpad-provisioner.git
 cd mixpad-provisioner
 
 # 2. Interactive setup wizard: configures .env (SSID, multiple ALLOWED_MACS,
