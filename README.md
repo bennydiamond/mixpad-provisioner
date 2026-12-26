@@ -123,3 +123,10 @@ redacted):
 - `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`), including an
   automatic remote diagnostic dump (`df -h`, `mount`, `ps`, `/var/log/messages`,
   `.provision_state`, container logs) if `provision` encounters an error.
+
+## License
+
+Free for noncommercial use: personal, hobby, research and noncommercial organizations. This repository's own
+work, including the takeover tooling, is licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md); commercial use needs a separate license from the copyright
+holder. This is not an open-source license. The `mixpad_rea` submodule carries its own license and notices.
