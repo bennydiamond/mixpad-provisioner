@@ -1,4 +1,4 @@
 [submodule "mixpad_rea"]
 	path = mixpad_rea
 	url = git@github.com:bennydiamond/mixpad_rea.git
-	branch = feat/stock-ota-takeover
+	branch = main
