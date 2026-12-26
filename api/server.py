@@ -5,7 +5,8 @@ This stands in for ``homemate.orvibo.com`` / ``download.orvibo.com`` so a
 factory-stock MixPad D1 on our laptop softAP fetches a package *we* built
 instead of Orvibo's. It only ever has to serve one device on a closed network.
 
-Behaviour, matching docs/reverse_engineering/homeai_ota_process.md section 2:
+Behaviour (reverse-engineered from the stock update client; kept in the
+maintainer's private research notes, not in this repository):
 
 * ``GET /getAppUpgradeInfo`` with ``source=HomeAI_OS_Kernel`` (the system /
   kernel channel, which flashes recovery + rootfs via RKFW) -> answer HTTP 200
@@ -48,7 +49,7 @@ OFFER_VERSION = os.environ.get("OFFER_VERSION", "9.9.9.999")
 
 
 def _version_code(dotted: str) -> int:
-    """a.b.c.d -> a*1e7 + b*1e5 + c*1e3 + d, per homeai_ota_process.md section 2."""
+    """a.b.c.d -> a*1e7 + b*1e5 + c*1e3 + d: the stock client's own version encoding."""
     parts = [int(p) for p in dotted.split(".")]
     while len(parts) < 4:
         parts.append(0)
