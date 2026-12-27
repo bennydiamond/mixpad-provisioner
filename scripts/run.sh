@@ -65,13 +65,49 @@ dc() {
 	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "$@"
 }
 
+# device_state IP MAC ACKS REQUESTS: how far the device got, or nothing when it never asked for a HomeAI_OS update, which
+# only a MixPad does. ACKS (lines "IP MAC") are all the addresses given out: a stock MixPad may get another one each time
+# it connects, so what it did is looked up under every address its MAC had.
+device_state() {
+	local ip="$1" mac="$2" acks="$3" requests="$4" addr mine state="" out
+	while read -r addr; do
+		mine="$(grep -F "$addr - " <<< "$requests" | grep "^$addr - " || true)"
+		if grep -q ' - package delivered' <<< "$mine"; then
+			state=delivered
+		elif [ -z "$state" ] && grep -q 'getAppUpgradeInfo?.*source=HomeAI_OS' <<< "$mine"; then
+			state=asked
+		fi
+	done <<< "$(awk -v mac="$mac" -v ip="$ip" 'BEGIN { print ip } $2 == mac && $1 != ip { print $1 }' <<< "$acks" | sort -u)"
+	case "$state" in
+		asked) echo "MixPad: asked for an update, package not downloaded yet (tap Update on it)" ;;
+		delivered)
+			if out="$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+				-o ConnectTimeout=8 -i "$SSH_KEY_PATH" "root@$ip" 'echo ssh-ok' 2>&1)" && [ "$out" = ssh-ok ]; then
+				echo "MixPad: package installed, SSH ready"
+			else
+				echo "MixPad: package downloaded, no SSH yet (${out##*$'\n'})"
+			fi ;;
+	esac
+}
+
 show_leases() {
 	if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-softap'; then
 		local leases
 		leases="$(docker exec takeover-softap cat /var/lib/misc/dnsmasq.leases 2>/dev/null || true)"
 		if [ -n "$leases" ]; then
 			info "Active DHCP leases on takeover-softap:"
-			printf '%s\n' "$leases" | awk '{printf "  %-16s  MAC=%s  host=%s\n", $3, $2, $4}'
+			local requests acks mac ip host state ready=""
+			requests="$(docker logs takeover-api 2>&1 || true)"
+			acks="$(docker logs takeover-softap 2>&1 | sed -n 's/.*DHCPACK([^)]*) \([^ ]*\) \([^ ]*\).*/\1 \2/p' | sort -u || true)"
+			while read -r _ mac ip host _; do
+				printf '  %-16s  MAC=%s  host=%s\n' "$ip" "$mac" "$host"
+				state="$(device_state "$ip" "$mac" "$acks" "$requests")"
+				[ -n "$state" ] && printf '      ==> %s\n' "$state"
+				case "$state" in *"SSH ready") ready="$ready $ip" ;; esac
+			done <<< "$leases"
+			for ip in $ready; do
+				info "Ready to convert: ./scripts/run.sh provision --device root@$ip"
+			done
 		else
 			info "No DHCP leases yet on takeover-softap."
 		fi
@@ -147,6 +183,7 @@ if [ "$cmd" = "status" ]; then
 	done
 	need_docker
 	require_env
+	resolve_ssh_keys
 	dc ps
 	echo
 	show_leases
@@ -215,6 +252,8 @@ done
 
 if [ -z "$device" ]; then
 	warn "No --device specified."
+	require_env
+	resolve_ssh_keys
 	show_leases
 	usage_error "$0" "specify --device root@<IP> (e.g. ./scripts/run.sh provision --device root@10.201.126.83)"
 fi

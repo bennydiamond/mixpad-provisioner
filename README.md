@@ -57,7 +57,8 @@ Every script supports `-h` / `--help` and prints usage on invalid arguments.
 - On the MixPad panel, trigger **Check for update**. Each check takes **~60 seconds** (two
   30s `lgs.orvibo.com` HTTPS timeouts before falling back to plaintext `homemate.orvibo.com`).
   Tap **Update** (another ~60s check, then `do_upgrade_oem` runs live as root with no reboot).
-- Check connected devices and leases:
+- Check connected devices. A MixPad is recognised by its update requests; once it has downloaded the whole package, each
+  `status` also tries to log in over SSH, and shows the `provision` command when that works:
   ```bash
   ./scripts/run.sh status
   ```

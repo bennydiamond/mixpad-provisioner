@@ -196,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
+        if remaining == 0 and end == size - 1 and name == PACKAGE_NAME:
+            self.log_message("package delivered")  # `run.sh status` looks for this line
 
     # -- routing --------------------------------------------------------------
     def _route(self) -> None:
