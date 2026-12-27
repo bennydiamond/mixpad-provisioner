@@ -400,6 +400,10 @@ for req in \
 do
 	[ -f "$req" ] || die "missing required artifact: $req — run ./scripts/build.sh first"
 done
+# A git pull does not move the submodule: an old checkout still has the S50dropbear that opened a root shell on port 23.
+if grep -q 'sbin/inetd' "$SERVICES_DIR/S50dropbear"; then
+	die "$SERVICES_DIR/S50dropbear opens telnet: run 'git submodule update --init --recursive', then ./scripts/build.sh"
+fi
 
 info "Preflight: checking SSH access and mounts on $device..."
 d_ssh 'sh -s' <<'REMOTE'
@@ -480,7 +484,7 @@ else
 		d_copy "$SERVICES_DIR/S01logging" "/etc/init.d/S01logging" "0755"
 		d_copy "$SERVICES_DIR/S50dropbear" "/etc/init.d/S50dropbear" "0755"
 
-		# Commit overlay immediately and activate Tier-0 S50dropbear (SSH + Telnet + 5s WDT).
+		# Commit overlay immediately and activate Tier-0 S50dropbear (SSH + 5s WDT).
 		# Pre-create /var/run/dropbear (on tmpfs /run) before remounting /overlay ro, and run
 		# restart detached because S50dropbear calls `killall -9 dropbear`.
 		d_ssh 'mkdir -p /var/run/dropbear && sync && mount -o remount,ro /overlay && (sleep 1; /etc/init.d/S50dropbear restart) </dev/null >/dev/null 2>&1 &' || true
@@ -604,7 +608,7 @@ else
 	else
 		d_ssh 'sh -s' <<'REMOTE'
 			mount -o remount,rw /oem
-			# Stop stock Orvibo daemons ONLY (never touch dropbear, inetd, adbd, wpa_supplicant, dhcpcd, dbus-daemon).
+			# Stop stock Orvibo daemons ONLY (never touch dropbear, adbd, wpa_supplicant, dhcpcd, dbus-daemon).
 			for p in monitor guiservice vicenter vispeech vifamily intercom matterApp \
 			         blackboard_server system_manager resourcemanager audio_manager \
 			         mixpad_music ember_main mixpad_gui weston crond \

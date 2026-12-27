@@ -86,7 +86,7 @@ What `provision` does (power-loss-safe, resumable):
    `power-key.sh`, `thermal_supervisor.sh`, `apply_network.sh`, `pw_recovery.sh`, D-Bus
    policy `org.mixpad.conf`, and `provisioning_success.wav`).
 7. **Applies the `full` update package** via `mixpad_updater apply --no-services --no-reboot`
-   (writes `/userdata/update-manifest.json` so all 40 components verify clean from boot 1).
+   (writes `/userdata/update-manifest.json` so all 41 components verify clean from boot 1).
 8. **Optionally replaces U-Boot & Linux kernel boot splashes** (`REPLACE_BOOT_SPLASH=1` in
    `.env` or `--with-splash`; **off by default** because writing to `/dev/block/by-name/boot`
    is potentially dangerous and a power loss or incompatible layout could brick the device,
