@@ -820,7 +820,7 @@ d_ssh 'sync && reboot' || true
 
 if [ "${TARGET_WIFI_MODE:-keep}" = "clear" ]; then
 	info "Provisioning complete! Because TARGET_WIFI_MODE=clear, the MixPad will boot into"
-	info "provisioning mode (SoftAP 'MixPad-D1-Recovery' + BLE 'MixPad-D1-Improv')."
+	info "provisioning mode (Wi-Fi hotspot 'OpenMixPad-XXXXXX-Recovery' + BLE 'OpenMixPad-XXXXXX')."
 	info "Once you onboard it to your Wi-Fi, run post-boot verification with:"
 	info "  ./scripts/run.sh provision --device root@<NEW_LAN_IP> --verify-only"
 	info "Full log saved to $PROV_LOG_FILE"
