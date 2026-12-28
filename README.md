@@ -2,7 +2,7 @@
 
 Standalone, disposable toolkit to take over one or more **factory-stock** Orvibo MixPad D1
 devices over Wi-Fi (no serial console or enclosure opening required) and convert them in a
-single pass to the full OpenMixPad firmware from the [`openmixpad-fw-d1`](openmixpad-fw-d1/) submodule.
+single pass to the latest release of the [OpenMixPad firmware](https://github.com/bennydiamond/openmixpad-fw-d1).
 
 Once your MixPad(s) are provisioned, you no longer need this repository — use `openmixpad-fw-d1`
 directly for ongoing updates.
@@ -29,11 +29,11 @@ git clone --recurse-submodules https://github.com/bennydiamond/mixpad-provisione
 cd mixpad-provisioner
 
 # 2. Interactive setup wizard: configures .env (SSID, multiple ALLOWED_MACS,
-#    custom SSH key & root password) and initializes openmixpad-fw-d1's build container
+#    custom SSH key & root password)
 ./scripts/init.sh
 
-# 3. Build everything: openmixpad-fw-d1 full update package + recovery suite,
-#    customized takeover OTA archive, and Docker images
+# 3. Download the latest stable firmware release, and build the customized takeover
+#    OTA archive and Docker images (--build-firmware builds the firmware from source)
 ./scripts/build.sh
 
 # 4. Start the softAP + spoofed Orvibo OTA stack
@@ -83,7 +83,8 @@ Preview with `--dry-run`, then run the full conversion:
 > `9.9.9` (the spoofed update version), so any device showing `9.9.9` has been
 > through the takeover OTA and has SSH re-enabled — you can spot opened devices at
 > a glance without querying them. You can still run `provision` on the device later
-> to convert it fully.
+> to convert it fully. To also stop the stock updater from ever pulling a real Orvibo
+> OTA on its own, see [Optional: block stock Orvibo OTA](#optional-block-stock-orvibo-ota) below.
 
 What `provision` does (power-loss-safe, resumable):
 1. **Locks in persistent SSH first** (`S50dropbear`, `S01logging`, host keys, your
@@ -116,6 +117,27 @@ What `provision` does (power-loss-safe, resumable):
 10. **Runs post-boot verification** (`mixpad_updater verify-installed`, single `syslogd`,
     `S50dropbear`, `:8080/healthz`, `mixpad_gui`, disk/RAM/BT checks).
 
+### Optional: block stock Orvibo OTA
+
+Relevant **only** on a keep-stock device (SSH re-enabled, `provision` *not* run). Such a device
+still runs Orvibo's updater, so it can one day download and apply a real Orvibo OTA on its own —
+overwriting `/oem` (and your takeover SSH) or reflashing partitions. `block-ota` neutralizes that
+while leaving the rest of the stock experience intact:
+
+```bash
+./scripts/run.sh block-ota --device root@10.201.126.83            # set up
+./scripts/run.sh block-ota --device root@10.201.126.83 --dry-run  # preview first
+./scripts/run.sh block-ota --device root@10.201.126.83 --revert   # undo
+```
+
+It shadows the single on-device entry point both OTA channels funnel through
+(`/usr/bin/orb_start_upgrade`) with a no-op, re-applied every boot from the takeover's
+`S50dropbear` (so it survives reboots), and sets `auto_upgrade=0`. **DNS is left untouched**, so
+the stock app and cloud features keep working. Everything it does is undone by `--revert`.
+
+You do **not** need this on a converted device: `provision` removes the stock updater entirely and
+automatically clears any `block-ota` left behind.
+
 ### 3. Resume or safe restart after an interruption
 - **Interrupted mid-way (Ctrl-C, Wi-Fi drop, power loss)?** Simply re-run the same command:
   `./scripts/run.sh provision --device root@<IP>` — completed phases in
@@ -135,8 +157,8 @@ OpenMixPad software.
 
 Two upload-ready logs are maintained automatically (with `AP_PASSPHRASE` and `ROOT_PASSWORD`
 redacted):
-- `logs/build.log` — output of `scripts/init.sh` (submodule setup) and `scripts/build.sh`
-- `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`), including an
+- `logs/build.log` — output of `scripts/build.sh`
+- `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`, `block-ota`), including an
   automatic remote diagnostic dump (`df -h`, `mount`, `ps`, `/var/log/messages`,
   `.provision_state`, container logs) if `provision` encounters an error.
 
