@@ -42,6 +42,28 @@ cd mixpad-provisioner
 
 Every script supports `-h` / `--help` and prints usage on invalid arguments.
 
+## Choosing an Outcome
+
+Every path starts and ends the same way; only the step in between changes:
+
+```
+init.sh → build.sh → run.sh up --release-wifi
+   → join the device to the softAP, tap Check for update → Update
+   → run.sh status                 (confirms "SSH ready")
+   → ← pick ONE outcome from the table below →
+   → run.sh down --restore-wifi    (always do this last)
+```
+
+| Outcome | Command | Result |
+| :--- | :--- | :--- |
+| **Keep stock, SSH only** | *(nothing — stop here)* | Stock Orvibo experience untouched; permanent root SSH added. Stock updater is still live and could apply a real Orvibo OTA on its own later. |
+| **Keep stock, SSH + OTA blocked** | `run.sh block-ota --device root@<IP>` | Same as above, plus the stock updater is neutralized (survives reboots, reversible). Stock app/cloud features keep working — only OTA is blocked. |
+| **Undo the OTA block** | `run.sh block-ota --device root@<IP> --revert` | Back to "keep stock, SSH only". |
+| **Convert to OpenMixPad** | `run.sh provision --device root@<IP>` | Stock firmware fully replaced; stock updater removed entirely (any OTA block is auto-cleared). Use `openmixpad-fw-d1` for updates from here on. |
+
+Details on each step — joining the device to the softAP, what `provision` does phase by phase, and
+resuming an interrupted run — are in the step-by-step guide below.
+
 ## Step-by-Step: Takeover & Provision
 
 ### 1. Re-enable SSH on each stock MixPad
