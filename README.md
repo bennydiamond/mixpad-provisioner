@@ -70,6 +70,21 @@ Preview with `--dry-run`, then run the full conversion:
 ./scripts/run.sh provision --device root@10.201.126.83
 ```
 
+> [!TIP]
+> **Just want permanent SSH back, not OpenMixPad?** Then stop before this step.
+> The takeover OTA you ran in Step 1 (tapping **Update** on the panel) already
+> installs *permanent* SSH on its own: it writes Dropbear host keys, your
+> `authorized_keys`, and the hashed `ROOT_PASSWORD` to `/oem`, plus a persistent
+> `S50dropbear` into the overlay, so SSH survives reboots on port 22. Confirm it
+> with `./scripts/run.sh status` (it reports `SSH ready` after actually logging in
+> with your key), then simply **do not run `provision`** — the stock Orvibo
+> experience is left fully intact. The one lasting change is cosmetic, and doubles
+> as a handy tell-tale: the stock LCD UI will from then on report HomeAI version
+> `9.9.9` (the spoofed update version), so any device showing `9.9.9` has been
+> through the takeover OTA and has SSH re-enabled — you can spot opened devices at
+> a glance without querying them. You can still run `provision` on the device later
+> to convert it fully.
+
 What `provision` does (power-loss-safe, resumable):
 1. **Locks in persistent SSH first** (`S50dropbear`, `S01logging`, host keys, your
    `authorized_keys`, and hashed `ROOT_PASSWORD`), then verifies key-auth SSH before making
