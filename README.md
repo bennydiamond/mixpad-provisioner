@@ -2,7 +2,7 @@
 
 Standalone, disposable toolkit to take over one or more **factory-stock** Orvibo MixPad D1
 devices over Wi-Fi (no serial console or enclosure opening required) and convert them in a
-single pass to the full OpenMixPad firmware from the [`openmixpad-fw-d1`](openmixpad-fw-d1/) submodule.
+single pass to the latest release of the [OpenMixPad firmware](https://github.com/bennydiamond/openmixpad-fw-d1).
 
 Once your MixPad(s) are provisioned, you no longer need this repository — use `openmixpad-fw-d1`
 directly for ongoing updates.
@@ -35,11 +35,11 @@ git clone --recurse-submodules https://github.com/bennydiamond/mixpad-provisione
 cd mixpad-provisioner
 
 # 2. Interactive setup wizard: configures .env (SSID, multiple ALLOWED_MACS,
-#    custom SSH key & root password) and initializes openmixpad-fw-d1's build container
+#    custom SSH key & root password)
 ./scripts/init.sh
 
-# 3. Build everything: openmixpad-fw-d1 full update package + recovery suite,
-#    customized takeover OTA archive, and Docker images
+# 3. Download the latest stable firmware release, and build the customized takeover
+#    OTA archive and Docker images (--build-firmware builds the firmware from source)
 ./scripts/build.sh
 
 # 4. Start the softAP + spoofed Orvibo OTA stack
@@ -185,7 +185,7 @@ OpenMixPad software.
 
 Two upload-ready logs are maintained automatically (with `AP_PASSPHRASE` and `ROOT_PASSWORD`
 redacted):
-- `logs/build.log` — output of `scripts/init.sh` (submodule setup) and `scripts/build.sh`
+- `logs/build.log` — output of `scripts/build.sh`
 - `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`, `block-ota`), including an
   automatic remote diagnostic dump (`df -h`, `mount`, `ps`, `/var/log/messages`,
   `.provision_state`, container logs) if `provision` encounters an error.

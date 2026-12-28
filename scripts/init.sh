@@ -6,32 +6,26 @@
 #   1. Initializes the openmixpad-fw-d1 git submodule (if empty).
 #   2. Walks you through populating .env (Wi-Fi/uplink interfaces, SSID/passphrase,
 #      multiple comma-separated device MACs, SSH key pair, and root password).
-#   3. Runs openmixpad-fw-d1/scripts/init.sh so the firmware build container is ready.
 #
 # Usage:
 #   scripts/init.sh [OPTIONS]
 #
 # Options:
-#   --skip-submodule-init   Do not run openmixpad-fw-d1/scripts/init.sh (useful when
-#                           only re-running the .env wizard)
 #   --non-interactive       Do not prompt; copy .env.example to .env if missing
 #                           and validate existing .env
 #   -h, --help              Show this help message and exit
 #
 # Examples:
 #   ./scripts/init.sh
-#   ./scripts/init.sh --skip-submodule-init
 #   ./scripts/init.sh --non-interactive
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
-skip_sub_init=0
 non_interactive=0
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--skip-submodule-init) skip_sub_init=1 ;;
 		--non-interactive) non_interactive=1 ;;
 		-h|--help) show_help "$0"; exit 0 ;;
 		*) usage_error "$0" "unknown option: $1" ;;
@@ -289,12 +283,6 @@ REPLACE_BOOT_SPLASH=$REPLACE_BOOT_SPLASH
 EOF
 	chmod 600 "$ENV_FILE"
 	info "Wrote $ENV_FILE (mode 600)"
-fi
-
-if [ "$skip_sub_init" = 0 ]; then
-	init_log build "init.sh"
-	info "Initializing openmixpad-fw-d1 build environment (openmixpad-fw-d1/scripts/init.sh)..."
-	"$SUBMODULE_DIR/scripts/init.sh"
 fi
 
 info "Init complete. Next step: ./scripts/build.sh"
