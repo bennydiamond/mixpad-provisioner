@@ -5,3 +5,5 @@ keys/
 logs/*.log
 backups/
 payload/do_upgrade_oem
+__pycache__/
+*.pyc
