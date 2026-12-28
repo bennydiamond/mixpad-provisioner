@@ -4,6 +4,11 @@
 
 PROV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUBMODULE_DIR="$PROV_ROOT/openmixpad-fw-d1"
+# The firmware that provision installs, laid out like the firmware repository and all of one version. build.sh fills it.
+# shellcheck disable=SC2034  # read by the callers
+FW_DIR="$PROV_ROOT/firmware"
+# shellcheck disable=SC2034
+FW_RELEASES="https://github.com/bennydiamond/openmixpad-fw-d1/releases"
 ENV_FILE="$PROV_ROOT/.env"
 LOG_DIR="$PROV_ROOT/logs"
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the stock MixPad D1 takeover softAP/OTA stack and performs one-shot full
-# provisioning from the openmixpad-fw-d1 submodule.
+# provisioning with the firmware that build.sh put in firmware/.
 #
 # All output and failure diagnostics are written to logs/run.log (secrets are
 # never logged) so the log can be shared for troubleshooting.
@@ -348,8 +348,8 @@ REMOTE
 }
 
 replace_boot_splash() {
-	local uboot_bmp="$SUBMODULE_DIR/assets/screens/logo.bmp"
-	local kernel_bmp="$SUBMODULE_DIR/assets/screens/logo_kernel.bmp"
+	local uboot_bmp="$FW_DIR/assets/screens/logo.bmp"
+	local kernel_bmp="$FW_DIR/assets/screens/logo_kernel.bmp"
 	local repacker="$PROV_ROOT/scripts/repack-splash.py"
 	[ -f "$uboot_bmp" ]  || die "missing U-Boot splash bitmap: $uboot_bmp"
 	[ -f "$kernel_bmp" ] || die "missing Linux kernel splash bitmap: $kernel_bmp"
@@ -606,18 +606,18 @@ if [ "$verify_only" = 1 ]; then
 fi
 
 # --- Preflight: local artifacts ----------------------------------------------
-FULL_PKG="$SUBMODULE_DIR/build/update/full/mixpad-update.tar.gz"
-SERVICES_DIR="$SUBMODULE_DIR/services"
-CHIME_WAV="$SUBMODULE_DIR/assets/sounds/provisioning_success.wav"
-BOOTSTRAP_SH="$SUBMODULE_DIR/deploy/bootstrap.sh"
+FULL_PKG="$FW_DIR/build/update/full/mixpad-update.tar.gz"
+SERVICES_DIR="$FW_DIR/services"
+CHIME_WAV="$FW_DIR/assets/sounds/provisioning_success.wav"
+BOOTSTRAP_SH="$FW_DIR/deploy/bootstrap.sh"
 
 for req in \
 	"$FULL_PKG" \
 	"$BOOTSTRAP_SH" \
 	"$CHIME_WAV" \
-	"$SUBMODULE_DIR/src/recovery/mixpad_updater" \
-	"$SUBMODULE_DIR/src/recovery/mixpad_recovery_web" \
-	"$SUBMODULE_DIR/src/recovery/mixpad_recovery_lcd" \
+	"$FW_DIR/src/recovery/mixpad_updater" \
+	"$FW_DIR/src/recovery/mixpad_recovery_web" \
+	"$FW_DIR/src/recovery/mixpad_recovery_lcd" \
 	"$SERVICES_DIR/S01logging" \
 	"$SERVICES_DIR/S50dropbear" \
 	"$SERVICES_DIR/S98_lunch_init" \
@@ -631,11 +631,12 @@ for req in \
 do
 	[ -f "$req" ] || die "missing required artifact: $req — run ./scripts/build.sh first"
 done
-# A git pull does not move the submodule: an old checkout still has the S50dropbear that opened a root shell on port 23.
+# Firmware before the telnet removal has an S50dropbear that opens a root shell on port 23.
 if grep -q 'sbin/inetd' "$SERVICES_DIR/S50dropbear"; then
-	die "$SERVICES_DIR/S50dropbear opens telnet: run 'git submodule update --init --recursive', then ./scripts/build.sh"
+	die "$SERVICES_DIR/S50dropbear opens telnet: run ./scripts/build.sh for a newer firmware"
 fi
 
+info "Firmware to install: $(cat "$FW_DIR/VERSION" 2>/dev/null || echo unknown)"
 info "Preflight: checking SSH access and mounts on $device..."
 d_ssh 'sh -s' <<'REMOTE'
 	for m in /oem /overlay /userdata /orb_data; do
@@ -910,7 +911,7 @@ else
 			mkdir -p /orb_data/recovery
 REMOTE
 		for bin in mixpad_updater mixpad_recovery_web mixpad_recovery_lcd; do
-			d_copy "$SUBMODULE_DIR/src/recovery/$bin" "/orb_data/recovery/$bin" "0755"
+			d_copy "$FW_DIR/src/recovery/$bin" "/orb_data/recovery/$bin" "0755"
 		done
 		d_ssh 'sync'
 	fi

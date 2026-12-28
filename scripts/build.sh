@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds everything needed for stock MixPad D1 takeover and initial provisioning:
-#   1. Builds the full firmware update package + recovery suite inside the
-#      openmixpad-fw-d1 submodule (openmixpad-fw-d1/scripts/build.sh full).
+# Prepares everything needed for stock MixPad D1 takeover and initial provisioning:
+#   1. Downloads the latest stable OpenMixPad firmware release into firmware/, or with
+#      --build-firmware builds it from the openmixpad-fw-d1 submodule instead.
 #   2. Renders payload/do_upgrade_oem with your SSH public key and hashed root
 #      password from .env, and packs packages/HomeAI_OS_takeover_OTA.tar.gz.
 #   3. Builds the softap and api Docker images (docker compose build).
@@ -12,28 +12,34 @@
 #   scripts/build.sh [OPTIONS]
 #
 # Options:
-#   --takeover-only    Skip building openmixpad-fw-d1 firmware; only rebuild the
-#                      takeover OTA archive and Docker images
-#   --firmware-only    Only build openmixpad-fw-d1 full update package + recovery suite
+#   --build-firmware   Build the firmware from the openmixpad-fw-d1 submodule instead of
+#                      downloading a release (the first time downloads about 1 GB of tools)
+#   --takeover-only    Leave the firmware as it is; only rebuild the takeover OTA archive
+#                      and Docker images
+#   --firmware-only    Only download (or build) the firmware
 #   --no-cache         Pass --no-cache to docker compose build
-#   --version VER      Pass --version VER to openmixpad-fw-d1/scripts/build.sh full
+#   --version VER      The release to download (default: the latest stable one), or with
+#                      --build-firmware the version label of the built package
 #   -h, --help         Show this help message and exit
 #
 # Examples:
 #   ./scripts/build.sh
+#   ./scripts/build.sh --version 2026.12.7
+#   ./scripts/build.sh --build-firmware
 #   ./scripts/build.sh --takeover-only
-#   ./scripts/build.sh --version 2026.12.25
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
 takeover_only=0
 firmware_only=0
+build_firmware=0
 no_cache=0
 fw_version=""
 
 while [ $# -gt 0 ]; do
 	case "$1" in
+		--build-firmware) build_firmware=1 ;;
 		--takeover-only) takeover_only=1 ;;
 		--firmware-only) firmware_only=1 ;;
 		--no-cache) no_cache=1 ;;
@@ -47,6 +53,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$takeover_only" = 1 ] && [ "$firmware_only" = 1 ] && usage_error "$0" "--takeover-only and --firmware-only cannot be combined"
+[ "$takeover_only" = 1 ] && [ "$build_firmware" = 1 ] && usage_error "$0" "--takeover-only and --build-firmware cannot be combined"
 
 need_docker
 require_env
@@ -56,16 +63,70 @@ resolve_ssh_keys
 
 init_log build "$*"
 
-# --- 1. Build openmixpad-fw-d1 full update package + recovery suite ----------------
-if [ "$takeover_only" = 0 ]; then
-	info "Step 1/3: Building openmixpad-fw-d1 full update package and recovery suite..."
-	if [ -n "$fw_version" ]; then
-		"$SUBMODULE_DIR/scripts/build.sh" native go full --version "$fw_version"
-	else
-		"$SUBMODULE_DIR/scripts/build.sh" native go full
+# --- 1. Firmware: a published release, or built from the submodule ------------
+# Both fill a new directory that replaces firmware/ only once it is complete.
+fw_new="$FW_DIR.new"
+
+download_firmware() {
+	local version="$fw_version" name url sums i path sum bin
+	need_cmd curl
+	if [ -z "$version" ]; then
+		url="$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$FW_RELEASES/latest")" ||
+			die "cannot reach $FW_RELEASES — check the internet connection"
+		version="${url##*/}"
 	fi
-	[ -f "$SUBMODULE_DIR/build/update/full/mixpad-update.tar.gz" ] || die "missing mixpad-update.tar.gz after build"
-	info "Firmware package ready: $SUBMODULE_DIR/build/update/full/mixpad-update.tar.gz"
+	[[ "$version" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]] || die "not a firmware release: '$version'"
+	name="openmixpad-$version-full.tar.gz"
+	info "Step 1/3: Downloading OpenMixPad firmware $version..."
+	mkdir -p "$fw_new/build/update/full" "$fw_new/src/recovery"
+	sums="$(curl -fsSL --retry 3 "$FW_RELEASES/download/$version/SHA256SUMS")" || die "firmware release $version not found"
+	curl -fL --no-progress-meter --retry 3 -o "$fw_new/$name" "$FW_RELEASES/download/$version/$name" || die "download failed: $name"
+	sum="$(printf '%s\n' "$sums" | awk -v n="$name" '{ sub(/^\*/, "", $2) } $2 == n { print $1 }')"
+	[ -n "$sum" ] && [ "$(sha256sum "$fw_new/$name" | cut -d' ' -f1)" = "$sum" ] || die "SHA-256 mismatch: $name"
+	mv "$fw_new/$name" "$fw_new/build/update/full/mixpad-update.tar.gz"
+
+	# provision starts the recovery suite before it applies the package, so it needs these as files.
+	i=0
+	# The manifest has no final newline, so read fails on the last line although it read it.
+	while read -r path sum || [ -n "$path" ]; do
+		bin="$fw_new/src/recovery/${path##*/}"
+		tar -xzOf "$fw_new/build/update/full/mixpad-update.tar.gz" "$(printf 'recovery/%04d' "$i")" > "$bin"
+		[ "$(sha256sum "$bin" | cut -d' ' -f1)" = "$sum" ] || die "SHA-256 mismatch in the package: $path"
+		chmod 755 "$bin"
+		i=$((i + 1))
+	done < <(tar -xzOf "$fw_new/build/update/full/mixpad-update.tar.gz" manifest.json | sed 's/"files":.*//' | tr '{' '\n' |
+		sed -n 's/.*"path":"\([^"]*\)".*"sha256":"\([0-9a-f]*\)".*/\1 \2/p')
+
+	# The boot scripts and sounds that are not in the package, from the same version.
+	git -C "$SUBMODULE_DIR" fetch --quiet --no-tags origin "refs/tags/$version:refs/tags/$version" ||
+		die "cannot fetch the sources of firmware $version"
+	git -C "$SUBMODULE_DIR" archive "refs/tags/$version" services assets deploy/bootstrap.sh | tar -x -C "$fw_new"
+	printf '%s\n' "$version" > "$fw_new/VERSION"
+}
+
+build_firmware() {
+	info "Step 1/3: Building the firmware from openmixpad-fw-d1..."
+	if [ ! -f "$SUBMODULE_DIR/src/ui/mixpad_flutter_gui/.dart_tool/package_config.json" ]; then
+		"$SUBMODULE_DIR/scripts/init.sh"
+	fi
+	"$SUBMODULE_DIR/scripts/build.sh" native go full ${fw_version:+--version "$fw_version"}
+	mkdir -p "$fw_new/build/update/full" "$fw_new/src/recovery" "$fw_new/deploy"
+	cp "$SUBMODULE_DIR/build/update/full/mixpad-update.tar.gz" "$fw_new/build/update/full/"
+	cp "$SUBMODULE_DIR"/src/recovery/mixpad_{updater,recovery_web,recovery_lcd} "$fw_new/src/recovery/"
+	cp "$SUBMODULE_DIR/deploy/bootstrap.sh" "$fw_new/deploy/"
+	cp -R "$SUBMODULE_DIR/services" "$SUBMODULE_DIR/assets" "$fw_new/"
+	sed -n 's/.*"version": *"\([^"]*\)".*/\1 (built here)/p' "$SUBMODULE_DIR/build/update/full/mixpad-update.json" > "$fw_new/VERSION"
+}
+
+if [ "$takeover_only" = 0 ]; then
+	rm -rf "$fw_new"
+	if [ "$build_firmware" = 1 ]; then build_firmware; else download_firmware; fi
+	for bin in mixpad_updater mixpad_recovery_web mixpad_recovery_lcd; do
+		[ -s "$fw_new/src/recovery/$bin" ] || die "the firmware package has no $bin"
+	done
+	rm -rf "$FW_DIR"
+	mv "$fw_new" "$FW_DIR"
+	info "Firmware ready: $(cat "$FW_DIR/VERSION")"
 fi
 
 if [ "$firmware_only" = 1 ]; then
