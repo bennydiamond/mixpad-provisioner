@@ -411,7 +411,24 @@ replace_boot_splash() {
 # alone so the stock cloud experience keeps working.
 # ============================================================================
 if [ "$cmd" = "block-ota" ]; then
-	trap - ERR  # self-contained and reversible; skip the provisioning diagnostics path
+	# Short failure summary instead of provision's full diagnostic dump: block-ota's
+	# two phases are short and reversible, so a pointer to the log plus the next command
+	# to run is enough (unlike provision, there's no .provision_state phase to report).
+	on_err_block_ota() {
+		local rc=$?
+		trap - ERR
+		warn "block-ota failed (exit $rc) on $device."
+		if [ "$revert" = 1 ]; then
+			warn "The revert may be only partially applied. Re-run to retry:"
+			warn "  ./scripts/run.sh block-ota --device $device --revert"
+		else
+			warn "The block may be only partially applied. Re-run to retry, or undo with:"
+			warn "  ./scripts/run.sh block-ota --device $device --revert"
+		fi
+		warn "Full log: $PROV_LOG_FILE"
+		exit "$rc"
+	}
+	trap on_err_block_ota ERR
 
 	if [ "$revert" = 1 ]; then
 		info "Reverting stock-OTA block on $device (restoring the Orvibo updater)..."
