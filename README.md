@@ -20,6 +20,12 @@ directly for ongoing updates.
 - Wi-Fi adapter supporting AP mode (`iw list` → "Supported interface modes" includes `AP`)
 - Port 53 free on `AP_IFACE` (if `systemd-resolved` holds `:53`, set `DNSStubListener=no` in
   `/etc/systemd/resolved.conf` and restart it)
+- `AP_IFACE` released from NetworkManager before `hostapd` starts, since the two fight over the
+  radio otherwise: pass `run.sh up --release-wifi` (undone by `down --restore-wifi`), or run
+  `nmcli device set <iface> managed no` yourself first if NetworkManager doesn't manage it on your
+  host, or you'd rather control that by hand. Not automatic on every `up`, since it's a host-wide
+  change (it can affect Wi-Fi on the host beyond this toolkit) that should be opt-in, not a
+  surprise side effect.
 
 ## Quick Start
 
