@@ -20,6 +20,12 @@ directly for ongoing updates.
 - Wi-Fi adapter supporting AP mode (`iw list` → "Supported interface modes" includes `AP`)
 - Port 53 free on `AP_IFACE` (if `systemd-resolved` holds `:53`, set `DNSStubListener=no` in
   `/etc/systemd/resolved.conf` and restart it)
+- `AP_IFACE` released from NetworkManager before `hostapd` starts, since the two fight over the
+  radio otherwise: pass `run.sh up --release-wifi` (undone by `down --restore-wifi`), or run
+  `nmcli device set <iface> managed no` yourself first if NetworkManager doesn't manage it on your
+  host, or you'd rather control that by hand. Not automatic on every `up`, since it's a host-wide
+  change (it can affect Wi-Fi on the host beyond this toolkit) that should be opt-in, not a
+  surprise side effect.
 
 ## Quick Start
 
@@ -41,6 +47,28 @@ cd mixpad-provisioner
 ```
 
 Every script supports `-h` / `--help` and prints usage on invalid arguments.
+
+## Choosing an Outcome
+
+Every path starts and ends the same way; only the step in between changes:
+
+```
+init.sh → build.sh → run.sh up --release-wifi
+   → join the device to the softAP, tap Check for update → Update
+   → run.sh status                 (confirms "SSH ready")
+   → ← pick ONE outcome from the table below →
+   → run.sh down --restore-wifi    (always do this last)
+```
+
+| Outcome | Command | Result |
+| :--- | :--- | :--- |
+| **Keep stock, SSH only** | *(nothing — stop here)* | Stock Orvibo experience untouched; permanent root SSH added. Stock updater is still live and could apply a real Orvibo OTA on its own later. |
+| **Keep stock, SSH + OTA blocked** | `run.sh block-ota --device root@<IP>` | Same as above, plus the stock updater is neutralized (survives reboots, reversible). Stock app/cloud features keep working — only OTA is blocked. |
+| **Undo the OTA block** | `run.sh block-ota --device root@<IP> --revert` | Back to "keep stock, SSH only". |
+| **Convert to OpenMixPad** | `run.sh provision --device root@<IP>` | Stock firmware fully replaced; stock updater removed entirely (any OTA block is auto-cleared). Use `openmixpad-fw-d1` for updates from here on. |
+
+Details on each step — joining the device to the softAP, what `provision` does phase by phase, and
+resuming an interrupted run — are in the step-by-step guide below.
 
 ## Step-by-Step: Takeover & Provision
 
@@ -83,7 +111,8 @@ Preview with `--dry-run`, then run the full conversion:
 > `9.9.9` (the spoofed update version), so any device showing `9.9.9` has been
 > through the takeover OTA and has SSH re-enabled — you can spot opened devices at
 > a glance without querying them. You can still run `provision` on the device later
-> to convert it fully.
+> to convert it fully. To also stop the stock updater from ever pulling a real Orvibo
+> OTA on its own, see [Optional: block stock Orvibo OTA](#optional-block-stock-orvibo-ota) below.
 
 What `provision` does (power-loss-safe, resumable):
 1. **Locks in persistent SSH first** (`S50dropbear`, `S01logging`, host keys, your
@@ -116,6 +145,27 @@ What `provision` does (power-loss-safe, resumable):
 10. **Runs post-boot verification** (`mixpad_updater verify-installed`, single `syslogd`,
     `S50dropbear`, `:8080/healthz`, `mixpad_gui`, disk/RAM/BT checks).
 
+### Optional: block stock Orvibo OTA
+
+Relevant **only** on a keep-stock device (SSH re-enabled, `provision` *not* run). Such a device
+still runs Orvibo's updater, so it can one day download and apply a real Orvibo OTA on its own —
+overwriting `/oem` (and your takeover SSH) or reflashing partitions. `block-ota` neutralizes that
+while leaving the rest of the stock experience intact:
+
+```bash
+./scripts/run.sh block-ota --device root@10.201.126.83            # set up
+./scripts/run.sh block-ota --device root@10.201.126.83 --dry-run  # preview first
+./scripts/run.sh block-ota --device root@10.201.126.83 --revert   # undo
+```
+
+It shadows the single on-device entry point both OTA channels funnel through
+(`/usr/bin/orb_start_upgrade`) with a no-op, re-applied every boot from the takeover's
+`S50dropbear` (so it survives reboots), and sets `auto_upgrade=0`. **DNS is left untouched**, so
+the stock app and cloud features keep working. Everything it does is undone by `--revert`.
+
+You do **not** need this on a converted device: `provision` removes the stock updater entirely and
+automatically clears any `block-ota` left behind.
+
 ### 3. Resume or safe restart after an interruption
 - **Interrupted mid-way (Ctrl-C, Wi-Fi drop, power loss)?** Simply re-run the same command:
   `./scripts/run.sh provision --device root@<IP>` — completed phases in
@@ -136,7 +186,7 @@ OpenMixPad software.
 Two upload-ready logs are maintained automatically (with `AP_PASSPHRASE` and `ROOT_PASSWORD`
 redacted):
 - `logs/build.log` — output of `scripts/init.sh` (submodule setup) and `scripts/build.sh`
-- `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`), including an
+- `logs/run.log` — output of `scripts/run.sh` (`up`, `down`, `provision`, `block-ota`), including an
   automatic remote diagnostic dump (`df -h`, `mount`, `ps`, `/var/log/messages`,
   `.provision_state`, container logs) if `provision` encounters an error.
 

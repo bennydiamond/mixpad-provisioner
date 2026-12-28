@@ -15,8 +15,10 @@
 #   logs [softap|api]          Follow container logs
 #   provision [OPTIONS]        Convert a stock-with-SSH MixPad to full OpenMixPad
 #   splash [OPTIONS]           Replace U-Boot & Linux boot splashes on an already-provisioned MixPad
+#   block-ota [OPTIONS]        Neutralize the stock Orvibo OTA updater on a takeover device
+#                              (shadows /usr/bin/orb_start_upgrade; reversible with --revert)
 #
-# Provision / splash options:
+# Provision / splash / block-ota options:
 #   --device USER@HOST         Target device (e.g. root@10.201.126.83). If omitted,
 #                              lists active DHCP leases from takeover-softap.
 #   --identity FILE            SSH private key (default: SSH_KEY_FILE in .env)
@@ -29,6 +31,7 @@
 #   --with-splash              Enable U-Boot & Linux boot splash flash (overrides REPLACE_BOOT_SPLASH=0)
 #   --skip-splash              Skip replacing U-Boot and Linux kernel boot splash bitmaps
 #   --verify-only              Only run post-boot verification against --device
+#   --revert                   (block-ota) Undo a previous block-ota, restoring the stock OTA updater
 #   -h, --help                 Show this help message and exit
 #
 # Resumability & safety:
@@ -47,6 +50,8 @@
 #   ./scripts/run.sh provision --device root@10.201.126.83 --yes
 #   ./scripts/run.sh splash --device root@192.168.0.151 --yes
 #   ./scripts/run.sh provision --device root@192.168.1.231 --verify-only
+#   ./scripts/run.sh block-ota --device root@10.201.126.83
+#   ./scripts/run.sh block-ota --device root@10.201.126.83 --revert
 #   ./scripts/run.sh down --restore-wifi
 set -euo pipefail
 # shellcheck source=lib.sh
@@ -57,7 +62,7 @@ set -euo pipefail
 cmd="$1"; shift
 case "$cmd" in
 	-h|--help) show_help "$0"; exit 0 ;;
-	up|down|status|logs|provision|splash) ;;
+	up|down|status|logs|provision|splash|block-ota) ;;
 	*) usage_error "$0" "unknown command: $cmd" ;;
 esac
 
@@ -215,7 +220,7 @@ if [ "$cmd" = "logs" ]; then
 fi
 
 # ============================================================================
-# Subcommands: provision / splash
+# Subcommands: provision / splash / block-ota
 # ============================================================================
 device=""
 identity_override=""
@@ -227,6 +232,7 @@ skip_backup=0
 with_splash=0
 skip_splash=0
 verify_only=0
+revert=0
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -244,6 +250,7 @@ while [ $# -gt 0 ]; do
 		--with-splash) with_splash=1 ;;
 		--skip-splash) skip_splash=1 ;;
 		--verify-only) verify_only=1 ;;
+		--revert) revert=1 ;;
 		-h|--help) show_help "$0"; exit 0 ;;
 		*) usage_error "$0" "unknown option for '$cmd': $1" ;;
 	esac
@@ -265,7 +272,7 @@ if [ -n "$identity_override" ]; then
 fi
 resolve_ssh_keys
 
-init_log run "$cmd --device $device dry_run=$dry_run no_reboot=$no_reboot restart=$restart_mode skip_splash=$skip_splash verify_only=$verify_only"
+init_log run "$cmd --device $device dry_run=$dry_run no_reboot=$no_reboot restart=$restart_mode skip_splash=$skip_splash verify_only=$verify_only revert=$revert"
 
 SSH_OPTS=(-o "ForwardX11=no" -o "BatchMode=yes" -o "StrictHostKeyChecking=no" -o "UserKnownHostsFile=/dev/null" -o "LogLevel=ERROR" -o "ConnectTimeout=8" -i "$SSH_KEY_PATH")
 STATE_FILE="/userdata/.provision_state"
@@ -391,6 +398,191 @@ replace_boot_splash() {
 	info "  Boot splash verified (U-Boot logo.bmp + Linux logo_kernel.bmp, sha256=${actual_sha:0:16}...)."
 }
 
+# ============================================================================
+# block-ota: neutralize (or restore) the stock Orvibo OTA updater
+#
+# Both OTA channels (app `do_upgrade_oem` and kernel `do_upgrade_kernel` ->
+# `updateEngine`) are reached only through the on-device shell script
+# /usr/bin/orb_start_upgrade, and both callers (system_manager and the
+# S98_lunch_init boot re-run) invoke it by that absolute path. It lives on the
+# read-only rootfs, so we shadow it with a bind-mount over a no-op in writable
+# /oem, re-applied each boot from the takeover's S50dropbear (a new S??* name
+# would not run before /overlay mounts). DNS is left
+# alone so the stock cloud experience keeps working.
+# ============================================================================
+if [ "$cmd" = "block-ota" ]; then
+	# Short failure summary instead of provision's full diagnostic dump: block-ota's
+	# two phases are short and reversible, so a pointer to the log plus the next command
+	# to run is enough (unlike provision, there's no .provision_state phase to report).
+	on_err_block_ota() {
+		local rc=$?
+		trap - ERR
+		warn "block-ota failed (exit $rc) on $device."
+		if [ "$revert" = 1 ]; then
+			warn "The revert may be only partially applied. Re-run to retry:"
+			warn "  ./scripts/run.sh block-ota --device $device --revert"
+		else
+			warn "The block may be only partially applied. Re-run to retry, or undo with:"
+			warn "  ./scripts/run.sh block-ota --device $device --revert"
+		fi
+		warn "Full log: $PROV_LOG_FILE"
+		exit "$rc"
+	}
+	trap on_err_block_ota ERR
+
+	if [ "$revert" = 1 ]; then
+		info "Reverting stock-OTA block on $device (restoring the Orvibo updater)..."
+		if [ "$dry_run" = 1 ]; then
+			info "[dry-run] umount /usr/bin/orb_start_upgrade, strip the mixpad-block-ota hook from /etc/init.d/S50dropbear, and remove /oem/no_ota.sh (auto_upgrade is left at 0)"
+			exit 0
+		fi
+		d_ssh 'sh -s' <<'REMOTE'
+		set -e
+		ORB=/usr/bin/orb_start_upgrade
+		S50=/etc/init.d/S50dropbear
+
+		mount -o remount,rw /oem 2>/dev/null || true
+		mount -o remount,rw /overlay 2>/dev/null || true
+
+		# Drop the live shadow (loop in case it was ever stacked).
+		n=0
+		while mountpoint -q "$ORB" 2>/dev/null; do
+			umount "$ORB" 2>/dev/null || break
+			n=$((n + 1)); [ "$n" -ge 10 ] && break
+		done
+
+		# Remove the boot hook from S50dropbear.
+		if [ -f "$S50" ] && grep -q mixpad-block-ota "$S50"; then
+			awk '/# >>> mixpad-block-ota >>>/{skip=1} skip!=1{print} /# <<< mixpad-block-ota <<</{skip=0}' "$S50" > /tmp/S50.unblock
+			cat /tmp/S50.unblock > "$S50"; chmod 755 "$S50"; rm -f /tmp/S50.unblock
+			echo "removed boot hook from S50dropbear"
+		fi
+
+		# auto_upgrade is intentionally left at 0 (not restored).
+		rm -f /oem/no_ota.sh 2>/dev/null || true
+		sync
+		mount -o remount,ro /overlay 2>/dev/null || true
+		mount -o remount,ro /oem 2>/dev/null || true
+
+		if mountpoint -q "$ORB" 2>/dev/null; then
+			echo "note: live shadow still held (a process is using it); it is gone after the next reboot now that the hook is removed."
+		else
+			echo "OK: stock OTA updater restored."
+		fi
+REMOTE
+		info "block-ota reverted on $device."
+		exit 0
+	fi
+
+	if [ "$dry_run" = 0 ] && [ "$assume_yes" = 0 ]; then
+		printf '\nThis neutralizes the stock Orvibo OTA updater on %s by shadowing\n' "$device" >&2
+		printf '/usr/bin/orb_start_upgrade with a no-op, hooking the bind-mount into the\n' >&2
+		printf 'takeover S50dropbear so it re-applies every boot, and setting auto_upgrade=0.\n' >&2
+		printf 'The rest of the stock experience is left intact (DNS is untouched).\n' >&2
+		printf 'Reversible with --revert. Continue? [y/N]: ' >&2
+		IFS= read -r ans || true
+		case "$ans" in
+			y|Y|yes|YES) ;;
+			*) info "Aborted by user."; exit 0 ;;
+		esac
+	fi
+
+	info "Blocking stock OTA on $device..."
+	if [ "$dry_run" = 1 ]; then
+		info "[dry-run] install /oem/no_ota.sh, set auto_upgrade=0 in blackboard.ini, hook the bind-mount into /etc/init.d/S50dropbear, clear any staged package, and bind-mount /oem/no_ota.sh over /usr/bin/orb_start_upgrade"
+		exit 0
+	fi
+
+	# Preflight + make /oem and /overlay writable for this run.
+	d_ssh '[ -e /usr/bin/orb_start_upgrade ] || { echo "no stock /usr/bin/orb_start_upgrade found (device already fully provisioned?) — nothing to block" >&2; exit 1; }
+		mount -o remount,rw /oem && mount -o remount,rw /overlay'
+
+	# Install the shadow (a real file in writable /oem that the bind-mount points at).
+	noota_tmp="$(mktemp)"
+	cat > "$noota_tmp" <<'NOOTA'
+#!/bin/sh
+# Shadow for /usr/bin/orb_start_upgrade, installed by mixpad-provisioner
+# `run.sh block-ota` and bind-mounted over the stock updater entry point so no
+# Orvibo OTA (app or kernel channel) is ever unpacked or applied. It reports
+# success and clears any staged package so system_manager and S98_lunch_init do
+# not reboot to retry. Undo with `run.sh block-ota --revert`.
+rm -f /oem/upgrade.mark /userdata/upgrade_failed_mark \
+      /userdata/app_oem_update.bin /data/system_update.zip 2>/dev/null
+echo "[block-ota] refused stock OTA invocation: $*" >> /userdata/takeover.log 2>/dev/null
+exit 0
+NOOTA
+	d_copy "$noota_tmp" "/oem/no_ota.sh" "0755"
+	rm -f "$noota_tmp"
+
+	d_ssh 'sh -s' <<'REMOTE'
+		set -e
+		ORB=/usr/bin/orb_start_upgrade
+		S50=/etc/init.d/S50dropbear
+		BB=/userdata/config/blackboard.ini
+
+		# auto_upgrade=0 (best effort; the shadow is the real guarantee — system_manager
+		# may rewrite blackboard.ini). Not restored by --revert.
+		if [ -f "$BB" ]; then
+			if grep -q auto_upgrade "$BB"; then
+				sed 's/\(auto_upgrade[[:space:]]*=[[:space:]]*\)[0-9][0-9]*/\10/' "$BB" > /tmp/bb.blockota && cat /tmp/bb.blockota > "$BB" && rm -f /tmp/bb.blockota
+				echo "auto_upgrade set to 0"
+			else
+				case "$(cat "$BB")" in
+					*=*) printf 'auto_upgrade=0\n' >> "$BB"; echo "appended auto_upgrade=0" ;;
+					*) echo "WARN: blackboard.ini format unrecognized; left auto_upgrade unchanged" >&2 ;;
+				esac
+			fi
+		else
+			echo "note: $BB absent; skipping auto_upgrade (the shadow still disables OTA)"
+		fi
+
+		# Persist the shadow: hook the bind-mount into the takeover S50dropbear, which rcS
+		# runs every boot. A brand-new S??* name would not run (glob expanded before /overlay
+		# mounts), so we extend the existing overlaid script.
+		if [ -f "$S50" ]; then
+			if grep -q mixpad-block-ota "$S50"; then
+				echo "boot hook already present in S50dropbear"
+			else
+				awk '
+					!ins && /start\|""\)/ {
+						print
+						print "    # >>> mixpad-block-ota >>> (run.sh block-ota)"
+						print "    [ -x /oem/no_ota.sh ] && { mountpoint -q /usr/bin/orb_start_upgrade 2>/dev/null || mount --bind /oem/no_ota.sh /usr/bin/orb_start_upgrade 2>/dev/null; }"
+						print "    # <<< mixpad-block-ota <<<"
+						ins = 1; next
+					}
+					{ print }
+				' "$S50" > /tmp/S50.blockota
+				if grep -q mixpad-block-ota /tmp/S50.blockota; then
+					cat /tmp/S50.blockota > "$S50"; chmod 755 "$S50"
+					echo "installed boot hook into S50dropbear"
+				else
+					echo "WARN: no insertion anchor in S50dropbear; boot persistence NOT installed (live shadow still active)" >&2
+				fi
+				rm -f /tmp/S50.blockota
+			fi
+		else
+			echo "WARN: $S50 absent; cannot persist across reboot (is this a takeover device?)" >&2
+		fi
+
+		# Apply now: drop any staged package, then bind-mount the shadow live.
+		rm -f /oem/upgrade.mark /userdata/upgrade_failed_mark 2>/dev/null || true
+		mountpoint -q "$ORB" 2>/dev/null || mount --bind /oem/no_ota.sh "$ORB"
+		sync
+		mount -o remount,ro /overlay 2>/dev/null || true
+		mount -o remount,ro /oem 2>/dev/null || true
+
+		if mountpoint -q "$ORB" 2>/dev/null; then
+			echo "OK: $ORB is shadowed; stock OTA is neutralized."
+		else
+			echo "ERROR: bind-mount verification failed" >&2; exit 1
+		fi
+REMOTE
+	info "Stock OTA neutralized on $device — the updater now does nothing and the shadow survives reboots."
+	info "Undo with: ./scripts/run.sh block-ota --device $device --revert"
+	exit 0
+fi
+
 if [ "$cmd" = "splash" ]; then
 	if [ "$dry_run" = 0 ] && [ "$assume_yes" = 0 ]; then
 		printf '\nWARNING: This writes directly to /dev/block/by-name/boot on %s to replace\n' "$device" >&2
@@ -507,9 +699,13 @@ else
 	pubkey_str="$(tr -d '\r\n' < "$SSH_PUBKEY_PATH")"
 	shadow_line="$(make_shadow_line "${ROOT_PASSWORD:-mixpad}")"
 	if [ "$dry_run" = 1 ]; then
-		info "[dry-run] remount /oem + /overlay rw, write /oem/{dropbear,ssh_keys/authorized_keys,shadow.custom}, install S01logging + S50dropbear, restart S50dropbear, verify key auth"
+		info "[dry-run] remount /oem + /overlay rw, undo any prior block-ota (unmount orb_start_upgrade shadow, rm /oem/no_ota.sh), write /oem/{dropbear,ssh_keys/authorized_keys,shadow.custom}, install S01logging + S50dropbear, restart S50dropbear, verify key auth"
 	else
 		d_ssh "mount -o remount,rw /oem && mount -o remount,rw /overlay"
+		# Undo any prior `block-ota`: conversion removes stock OTA entirely, so the shadow
+		# is moot. The new S50dropbear below replaces the takeover boot hook and Phase 4
+		# drops blackboard.ini; here we only clear the live bind-mount and its backing file.
+		d_ssh 'while mountpoint -q /usr/bin/orb_start_upgrade 2>/dev/null; do umount /usr/bin/orb_start_upgrade 2>/dev/null || break; done; rm -f /oem/no_ota.sh'
 		# Host keys (generate if absent), authorized_keys, shadow.custom
 		d_ssh '
 			mkdir -p /oem/dropbear /oem/ssh_keys
