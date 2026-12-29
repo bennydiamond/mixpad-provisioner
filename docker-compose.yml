@@ -14,6 +14,8 @@ services:
       - NET_RAW
     devices:
       - /dev/rfkill:/dev/rfkill
+    volumes:
+      - ./captures:/captures
     environment:
       AP_IFACE: ${AP_IFACE}
       AP_SSID: ${AP_SSID:-MixPad-OTA}
@@ -27,6 +29,7 @@ services:
       UPLINK_IFACE: ${UPLINK_IFACE:-}
       WIFI_SPOOF_MODE: ${WIFI_SPOOF_MODE:-1}
       ALLOWED_MACS: ${ALLOWED_MACS:-}
+      CAPTURE_FILE: ${CAPTURE_FILE:-}
 
   api:
     build: ./api

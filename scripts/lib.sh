@@ -79,15 +79,16 @@ require_env() {
 resolve_path() {
 	local p="$1"
 	case "$p" in
+		"~/"*) printf '%s/%s\n' "$HOME" "${p#\~/}" ;;
 		/*) printf '%s\n' "$p" ;;
 		*)  printf '%s/%s\n' "$PROV_ROOT" "$p" ;;
 	esac
 }
 
-# Resolve SSH private/public key paths from .env (falling back to openmixpad-fw-d1 default).
+# Resolve SSH private/public key paths from .env (falling back to keys/mixpad_ecdsa).
 # Validates that the public key is ECDSA or RSA (Dropbear 2019.78 rejects Ed25519).
 resolve_ssh_keys() {
-	local key="${SSH_KEY_FILE:-openmixpad-fw-d1/mixpad_d1_ecdsa}"
+	local key="${SSH_KEY_FILE:-keys/mixpad_ecdsa}"
 	SSH_KEY_PATH="$(resolve_path "$key")"
 	if [ -n "${SSH_PUBKEY_FILE:-}" ]; then
 		SSH_PUBKEY_PATH="$(resolve_path "$SSH_PUBKEY_FILE")"

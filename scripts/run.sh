@@ -9,9 +9,11 @@
 #   scripts/run.sh <COMMAND> [OPTIONS]
 #
 # Commands:
-#   up [--release-wifi]        Start takeover softAP + OTA API containers
+#   up [OPTIONS]               Start takeover softAP + OTA API containers
+#                              Options: --release-wifi, --capture, --capture-file NAME
 #   down [--restore-wifi]      Stop takeover containers (optionally restore Wi-Fi)
-#   status                     Show container status, DHCP leases, and OTA logs
+#   status [--watch]           Show container status, DHCP leases, and OTA logs
+#                              (--watch refreshes every 5s until Ctrl-C)
 #   logs [softap|api]          Follow container logs
 #   provision [OPTIONS]        Convert a stock-with-SSH MixPad to full OpenMixPad
 #   splash [OPTIONS]           Replace U-Boot & Linux boot splashes on an already-provisioned MixPad
@@ -45,7 +47,9 @@
 #
 # Examples:
 #   ./scripts/run.sh up --release-wifi
-#   ./scripts/run.sh status
+#   ./scripts/run.sh up --release-wifi --capture
+#   ./scripts/run.sh up --release-wifi --capture-file decoy-debug.pcap
+#   ./scripts/run.sh status --watch
 #   ./scripts/run.sh provision --device root@10.201.126.83 --dry-run
 #   ./scripts/run.sh provision --device root@10.201.126.83 --yes
 #   ./scripts/run.sh splash --device root@192.168.0.151 --yes
@@ -70,27 +74,38 @@ dc() {
 	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "$@"
 }
 
-# device_state IP MAC ACKS REQUESTS: how far the device got, or nothing when it never asked for a HomeAI_OS update, which
-# only a MixPad does. ACKS (lines "IP MAC") are all the addresses given out: a stock MixPad may get another one each time
+# device_state IP MAC HOST ACKS REQUESTS: how far the device got, or nothing when it isn't a MixPad.
+# ACKS (lines "IP MAC") are all the addresses given out: a stock MixPad may get another one each time
 # it connects, so what it did is looked up under every address its MAC had.
 device_state() {
-	local ip="$1" mac="$2" acks="$3" requests="$4" addr mine state="" out
+	local ip="$1" mac="$2" host="$3" acks="$4" requests="$5" addr mine state="" out
 	while read -r addr; do
 		mine="$(grep -F "$addr - " <<< "$requests" | grep "^$addr - " || true)"
 		if grep -q ' - package delivered' <<< "$mine"; then
 			state=delivered
-		elif [ -z "$state" ] && grep -q 'getAppUpgradeInfo?.*source=HomeAI_OS' <<< "$mine"; then
+		elif [ "$state" != "delivered" ] && grep -Eq 'getAppUpgradeInfo\?.*source=HomeAI_OS(&| )' <<< "$mine"; then
 			state=asked
+		elif [ -z "$state" ] && grep -q 'getAppUpgradeInfo?.*source=HomeAI_OS_Kernel' <<< "$mine"; then
+			state=kernel
 		fi
 	done <<< "$(awk -v mac="$mac" -v ip="$ip" 'BEGIN { print ip } $2 == mac && $1 != ip { print $1 }' <<< "$acks" | sort -u)"
 	case "$state" in
-		asked) echo "MixPad: asked for an update, package not downloaded yet (tap Update on it)" ;;
+		"")
+			if [ "$host" = "rk3326_64" ]; then
+				echo "MixPad: connected — waiting for HTTP OTA check (~1.5-2 min after joining for Update button on LCD)"
+			fi ;;
+		kernel)
+			echo "MixPad: kernel channel checked — waiting for app channel (~30s until Update button appears on LCD)" ;;
+		asked)
+			echo "MixPad: update offered — Update button should now be visible on LCD (re-enter System Update if needed; ~60s after tapping Update to download)" ;;
 		delivered)
 			if out="$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
 				-o ConnectTimeout=8 -i "$SSH_KEY_PATH" "root@$ip" 'echo ssh-ok' 2>&1)" && [ "$out" = ssh-ok ]; then
 				echo "MixPad: package installed, SSH ready"
 			else
-				echo "MixPad: package downloaded, no SSH yet (${out##*$'\n'})"
+				local err
+				err="$(printf '%s' "${out##*$'\n'}" | tr -d '\r')"
+				echo "MixPad: package downloaded, waiting for SSH (~60-90s after download; $err)"
 			fi ;;
 	esac
 }
@@ -106,7 +121,7 @@ show_leases() {
 			acks="$(docker logs takeover-softap 2>&1 | sed -n 's/.*DHCPACK([^)]*) \([^ ]*\) \([^ ]*\).*/\1 \2/p' | sort -u || true)"
 			while read -r _ mac ip host _; do
 				printf '  %-16s  MAC=%s  host=%s\n' "$ip" "$mac" "$host"
-				state="$(device_state "$ip" "$mac" "$acks" "$requests")"
+				state="$(device_state "$ip" "$mac" "$host" "$acks" "$requests")"
 				[ -n "$state" ] && printf '      ==> %s\n' "$state"
 				case "$state" in *"SSH ready") ready="$ready $ip" ;; esac
 			done <<< "$leases"
@@ -124,9 +139,16 @@ show_leases() {
 # ============================================================================
 if [ "$cmd" = "up" ]; then
 	release_wifi=0
+	capture=0
+	capture_file=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--release-wifi) release_wifi=1 ;;
+			--capture) capture=1 ;;
+			--capture-file)
+				[ $# -ge 2 ] || usage_error "$0" "--capture-file requires a filename"
+				capture=1
+				capture_file="$2"; shift ;;
 			-h|--help) show_help "$0"; exit 0 ;;
 			*) usage_error "$0" "unknown option for 'up': $1" ;;
 		esac
@@ -134,9 +156,21 @@ if [ "$cmd" = "up" ]; then
 	done
 	need_docker
 	require_env
-	init_log run "up"
+	if [ "$capture" = 1 ]; then
+		if [ -z "$capture_file" ]; then
+			capture_file="softap-$(date -u '+%Y%m%d-%H%M%SZ').pcap"
+		else
+			capture_file="$(basename "$capture_file")"
+			case "$capture_file" in
+				*.pcap|*.pcapng) ;;
+				*) capture_file="${capture_file}.pcap" ;;
+			esac
+		fi
+	fi
+	init_log run "up release_wifi=$release_wifi capture=$capture capture_file=$capture_file"
 	pkg="$PROV_ROOT/packages/${PACKAGE_NAME:-HomeAI_OS_takeover_OTA.tar.gz}"
 	[ -f "$pkg" ] || die "takeover package not found: $pkg — run ./scripts/build.sh first"
+	mkdir -p "$PROV_ROOT/captures"
 	if [ "$release_wifi" = 1 ]; then
 		if command -v nmcli >/dev/null 2>&1; then
 			info "Releasing ${AP_IFACE} from NetworkManager..."
@@ -146,12 +180,19 @@ if [ "$cmd" = "up" ]; then
 		fi
 	fi
 	info "Starting takeover containers (softap + api)..."
-	dc up -d
+	CAPTURE_FILE="$capture_file" dc up -d
 	dc ps
 	info "Takeover stack is up."
-	info "Next: join your stock MixPad(s) to '${AP_SSID:-MixPad-OTA}', trigger an update check"
-	info "(each check takes ~60s due to the two 30s lgs.orvibo.com timeouts), then tap Update."
-	info "Check connected devices with: ./scripts/run.sh status"
+	if [ "$capture" = 1 ]; then
+		info "Packet capture enabled: captures/$capture_file"
+		info "Stop with './scripts/run.sh down' to flush and finalize the capture."
+	fi
+	info "Next: join your stock MixPad(s) to '${AP_SSID:-MixPad-OTA}' and open Settings -> System Update."
+	info "Timing (be patient — the device hits lgs.orvibo.com HTTPS timeouts before falling back to HTTP):"
+	info "  - Update button appears on LCD: ~1.5-2 min after joining the SoftAP"
+	info "  - Package downloads after tapping Update: ~60s"
+	info "  - SSH opens after package download: ~60-90s"
+	info "Monitor live with: ./scripts/run.sh status --watch"
 	exit 0
 fi
 
@@ -168,8 +209,13 @@ if [ "$cmd" = "down" ]; then
 	need_docker
 	require_env
 	init_log run "down"
+	active_capture="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' takeover-softap 2>/dev/null | sed -n 's/^CAPTURE_FILE=//p' || true)"
 	info "Stopping takeover containers..."
 	dc down
+	if [ -n "$active_capture" ] && [ -f "$PROV_ROOT/captures/$active_capture" ]; then
+		cap_size="$(wc -c < "$PROV_ROOT/captures/$active_capture")"
+		info "Saved packet capture: captures/$active_capture ($cap_size bytes)"
+	fi
 	if [ "$restore_wifi" = 1 ] && command -v nmcli >/dev/null 2>&1; then
 		info "Restoring ${AP_IFACE} to NetworkManager..."
 		nmcli device set "$AP_IFACE" managed yes || warn "nmcli returned non-zero"
@@ -179,8 +225,10 @@ if [ "$cmd" = "down" ]; then
 fi
 
 if [ "$cmd" = "status" ]; then
+	watch_mode=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
+			--watch|-w) watch_mode=1 ;;
 			-h|--help) show_help "$0"; exit 0 ;;
 			*) usage_error "$0" "unknown option for 'status': $1" ;;
 		esac
@@ -189,13 +237,36 @@ if [ "$cmd" = "status" ]; then
 	need_docker
 	require_env
 	resolve_ssh_keys
-	dc ps
-	echo
-	show_leases
-	echo
-	if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-api'; then
-		info "Recent takeover-api requests:"
-		docker logs --tail 15 takeover-api 2>&1 || true
+
+	print_status() {
+		dc ps
+		active_capture="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' takeover-softap 2>/dev/null | sed -n 's/^CAPTURE_FILE=//p' || true)"
+		if [ -n "$active_capture" ]; then
+			if [ -f "$PROV_ROOT/captures/$active_capture" ]; then
+				cap_size="$(wc -c < "$PROV_ROOT/captures/$active_capture")"
+				info "Active packet capture: captures/$active_capture ($cap_size bytes)"
+			else
+				info "Active packet capture: captures/$active_capture (waiting for packets)"
+			fi
+		fi
+		echo
+		show_leases
+		echo
+		if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-api'; then
+			info "Recent takeover-api requests:"
+			docker logs --tail 15 takeover-api 2>&1 || true
+		fi
+	}
+
+	if [ "$watch_mode" = 1 ]; then
+		while true; do
+			printf '\033[H\033[2J'
+			printf '=== MixPad Provisioner Status (%s) — refreshing every 5s (Ctrl-C to stop) ===\n\n' "$(_ts)"
+			print_status
+			sleep 5
+		done
+	else
+		print_status
 	fi
 	exit 0
 fi
@@ -732,6 +803,81 @@ else
 	mark_phase "phase_1_ssh"
 fi
 
+# Live progress helpers: write in-place status to /dev/tty (if available) so
+# long transfers never look stalled and logs/run.log stays free of \r noise.
+watch_file_progress() {
+	local pid="$1" file="$2" label="$3"
+	local start now elapsed sz
+	start="$(date +%s)"
+	if [ -w /dev/tty ]; then
+		while kill -0 "$pid" 2>/dev/null; do
+			now="$(date +%s)"
+			elapsed=$((now - start))
+			sz="$(du -h "$file" 2>/dev/null | awk '{print $1}')"
+			printf '\r  ... %s: %s written (%ds)   ' "$label" "${sz:-0}" "$elapsed" > /dev/tty 2>/dev/null || true
+			sleep 1
+		done
+		printf '\r\033[K' > /dev/tty 2>/dev/null || true
+	fi
+	wait "$pid"
+}
+
+watch_elapsed() {
+	local pid="$1" label="$2"
+	local start now elapsed
+	start="$(date +%s)"
+	if [ -w /dev/tty ]; then
+		while kill -0 "$pid" 2>/dev/null; do
+			now="$(date +%s)"
+			elapsed=$((now - start))
+			printf '\r  ... %s (%ds elapsed)   ' "$label" "$elapsed" > /dev/tty 2>/dev/null || true
+			sleep 1
+		done
+		printf '\r\033[K' > /dev/tty 2>/dev/null || true
+	fi
+	wait "$pid"
+}
+
+stream_with_progress() {
+	local src="$1" label="$2"
+	if command -v python3 >/dev/null 2>&1; then
+		python3 - "$src" "$label" <<'PY'
+import os, sys, time
+src, label = sys.argv[1], sys.argv[2]
+total = os.path.getsize(src)
+sent = 0
+t0 = time.monotonic()
+last = 0.0
+tty = None
+try:
+    tty = open('/dev/tty', 'w')
+except OSError:
+    tty = None
+out = sys.stdout.buffer
+with open(src, 'rb') as fh:
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        out.write(chunk)
+        sent += len(chunk)
+        now = time.monotonic()
+        if tty and (now - last >= 0.5 or sent == total):
+            pct = (sent * 100.0 / total) if total else 100.0
+            tty.write(f"\r  ... {label}: {sent/1048576:.1f} / {total/1048576:.1f} MB ({pct:.0f}%, {int(now-t0)}s)   ")
+            tty.flush()
+            last = now
+out.flush()
+if tty:
+    tty.write("\r\033[K")
+    tty.flush()
+    tty.close()
+PY
+	else
+		cat "$src"
+	fi
+}
+
 # ============================================================================
 # Phase 2/9: Full pre-modification backup (/oem, /userdata, /orb_data, /overlay)
 # ============================================================================
@@ -740,7 +886,7 @@ if [ "$skip_backup" = 1 ]; then
 elif phase_done "phase_2_backup"; then
 	info "[Phase 2/9] Pre-modification backup already completed (skipping)."
 else
-	info "[Phase 2/9] Backing up /oem, /userdata, /orb_data, and /overlay/upper to host (this takes ~20-45s)..."
+	info "[Phase 2/9] Backing up /oem, /userdata, /orb_data, and /overlay/upper to host (this takes ~1-2 min)..."
 	if [ "$dry_run" = 1 ]; then
 		info "[dry-run] stream tar.gz backups of /oem, /userdata, /orb_data, /overlay/upper into backups/<mac>-<timestamp>/"
 	else
@@ -753,7 +899,8 @@ else
 			rpath="${pair#*:}"
 			info "  Backing up $rpath -> ${name}.tar.gz ..."
 			# BusyBox tar may exit 1 if a stock log file changes while reading; check archive integrity afterwards.
-			d_ssh "tar -C / -czf - '${rpath#/}' 2>/dev/null || true" > "$bkp_dir/${name}.tar.gz"
+			d_ssh "tar -C / -czf - '${rpath#/}' 2>/dev/null || true" > "$bkp_dir/${name}.tar.gz" &
+			watch_file_progress "$!" "$bkp_dir/${name}.tar.gz" "Backing up $rpath"
 			gzip -t "$bkp_dir/${name}.tar.gz" || die "backup archive verification failed for $bkp_dir/${name}.tar.gz"
 			sz="$(du -h "$bkp_dir/${name}.tar.gz" | awk '{print $1}')"
 			info "  Saved ${name}.tar.gz ($sz)"
@@ -953,18 +1100,21 @@ fi
 if phase_done "phase_7_full"; then
 	info "[Phase 7/9] Full update package already applied (skipping)."
 else
-	info "[Phase 7/9] Streaming and applying full update package (this takes ~30-60s, do not unplug)..."
+	info "[Phase 7/9] Streaming and applying full update package (this takes ~1-2 min, do not unplug)..."
 	if [ "$dry_run" = 1 ]; then
 		info "[dry-run] stream $FULL_PKG -> /tmp/mixpad-provision.tar.gz and run /orb_data/recovery/mixpad_updater apply --no-services --no-reboot"
 	else
 		remote_pkg="/tmp/mixpad-provision-$$.tar.gz"
 		d_ssh 'mount -o remount,rw /oem'
-		d_ssh "cat > '$remote_pkg'" < "$FULL_PKG"
+		info "  Uploading $(basename "$FULL_PKG") ($(du -h "$FULL_PKG" | awk '{print $1}'))..."
+		stream_with_progress "$FULL_PKG" "Uploading $(basename "$FULL_PKG")" | d_ssh "cat > '$remote_pkg'"
+		info "  Applying update package on device..."
 		d_ssh "
 			set -e
 			/orb_data/recovery/mixpad_updater apply --package '$remote_pkg' --no-services --no-reboot
 			rm -f '$remote_pkg'
-		"
+		" &
+		watch_elapsed "$!" "Applying update package on device"
 	fi
 	mark_phase "phase_7_full"
 fi
@@ -1058,6 +1208,15 @@ if [ "${TARGET_WIFI_MODE:-keep}" = "clear" ]; then
 	info "Provisioning complete! Because TARGET_WIFI_MODE=clear, the MixPad will boot into"
 	info "provisioning mode (Wi-Fi hotspot 'OpenMixPad-XXXXXX-Recovery' + BLE 'OpenMixPad-XXXXXX')."
 	info "Once you onboard it to your Wi-Fi, run post-boot verification with:"
+	info "  ./scripts/run.sh provision --device root@<NEW_LAN_IP> --verify-only"
+	info "Full log saved to $PROV_LOG_FILE"
+	exit 0
+fi
+
+if [ "${TARGET_WIFI_MODE:-keep}" = "set" ] && [ "${TARGET_WIFI_SSID:-}" != "${AP_SSID:-}" ]; then
+	info "Provisioning complete! Because TARGET_WIFI_MODE=set switched Wi-Fi to '${TARGET_WIFI_SSID}',"
+	info "the MixPad is rebooting onto '${TARGET_WIFI_SSID}' (not this SoftAP '${AP_SSID:-}'), so skipping SoftAP wait."
+	info "Once it joins '${TARGET_WIFI_SSID}' and you find its IP, run post-boot verification with:"
 	info "  ./scripts/run.sh provision --device root@<NEW_LAN_IP> --verify-only"
 	info "Full log saved to $PROV_LOG_FILE"
 	exit 0

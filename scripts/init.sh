@@ -42,25 +42,36 @@ if [ ! -f "$SUBMODULE_DIR/scripts/build.sh" ] || [ ! -f "$SUBMODULE_DIR/src/go/b
 fi
 
 # Helper for interactive prompts with a default value.
+# Uses readline (-e) on interactive terminals so Backspace, Delete, and arrow keys work.
+# Input is always echoed visibly (including passphrases/passwords) so there is no doubt what was entered.
 prompt_val() {
 	local var_name="$1" label="$2" default_val="$3"
-	local reply=""
-	printf '%s [%s]: ' "$label" "$default_val" >&2
-	IFS= read -r reply || true
+	local reply="" prompt="${label} [${default_val}]: "
+	if [ -t 0 ]; then
+		IFS= read -r -e -p "$prompt" reply || true
+	else
+		printf '%s' "$prompt" >&2
+		IFS= read -r reply || true
+	fi
 	if [ -z "$reply" ]; then
 		reply="$default_val"
 	fi
 	printf -v "$var_name" '%s' "$reply"
 }
 
-prompt_secret() {
+# Helper for optional prompts where typing '-' explicitly clears a non-empty default.
+prompt_optional() {
 	local var_name="$1" label="$2" default_val="$3"
-	local reply="" hint="(empty)"
-	[ -n "$default_val" ] && hint="keep current"
-	printf '%s [%s]: ' "$label" "$hint" >&2
-	IFS= read -rs reply || true
-	printf '\n' >&2
-	if [ -z "$reply" ]; then
+	local reply="" prompt="${label} [${default_val}]: "
+	if [ -t 0 ]; then
+		IFS= read -r -e -p "$prompt" reply || true
+	else
+		printf '%s' "$prompt" >&2
+		IFS= read -r reply || true
+	fi
+	if [ "$reply" = "-" ]; then
+		reply=""
+	elif [ -z "$reply" ]; then
 		reply="$default_val"
 	fi
 	printf -v "$var_name" '%s' "$reply"
@@ -113,13 +124,16 @@ else
 	prompt_val AP_IFACE "SoftAP Wi-Fi interface (AP_IFACE)" "$default_wifi"
 
 	[ -n "$other_list" ] && printf 'Detected wired/other interfaces: %s\n' "$other_list" >&2
-	prompt_val UPLINK_IFACE "Optional host uplink interface for laptop internet (UPLINK_IFACE, blank for none)" "$default_uplink"
+	prompt_optional UPLINK_IFACE "Optional uplink interface to NAT internet to SoftAP clients (UPLINK_IFACE, '-' for none)" "$default_uplink"
 
 	printf '\nSoftAP operating mode:\n' >&2
 	printf '  1) Wi-Fi spoof mode (WIFI_SPOOF_MODE=1) - Impersonate your existing home Wi-Fi\n' >&2
 	printf '     (enables MAC allowlist so only your target MixPad(s) join)\n' >&2
-	printf '  2) Decoy AP mode (WIFI_SPOOF_MODE=0) - Dedicated temporary SSID for factory-new/reset\n' >&2
-	printf '     MixPads (disables MAC allowlist so phones with random MACs can join freely)\n' >&2
+	printf '  2) Decoy AP mode (WIFI_SPOOF_MODE=0) - Dedicated temporary SSID (disables MAC allowlist)\n' >&2
+	printf '     For factory-new/reset MixPads: pair first on a temporary internet-connected 2.4 GHz\n' >&2
+	printf '     SSID with the same name/passphrase, disable that SSID, then start this SoftAP.\n' >&2
+	printf '     (Hint: if the Orvibo app fails to set Wi-Fi, provision Wi-Fi via Matter e.g. Apple Home;\n' >&2
+	printf '      adding the device to the Orvibo app afterwards is not needed for takeover.)\n' >&2
 	default_spoof_choice="1"
 	[ "${WIFI_SPOOF_MODE:-1}" = "0" ] && default_spoof_choice="2"
 	spoof_choice=""
@@ -134,7 +148,7 @@ else
 		printf '\nEnter your real home Wi-Fi SSID/passphrase and list target MixPad MAC(s).\n' >&2
 		printf 'Remember to temporarily block those MAC(s) on your main AP during takeover.\n' >&2
 		prompt_val AP_SSID "Home Wi-Fi SSID to impersonate (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
-		prompt_secret AP_PASSPHRASE "Home Wi-Fi WPA2 passphrase (AP_PASSPHRASE)" "${AP_PASSPHRASE:-}"
+		prompt_val AP_PASSPHRASE "Home Wi-Fi WPA2 passphrase (AP_PASSPHRASE)" "${AP_PASSPHRASE:-}"
 		prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
 		while true; do
 			prompt_val ALLOWED_MACS "Allowed MixPad MAC(s), comma-separated (ALLOWED_MACS)" "${ALLOWED_MACS:-}"
@@ -146,25 +160,20 @@ else
 	else
 		printf '\nDedicated decoy AP mode: MAC allowlist will be disabled.\n' >&2
 		prompt_val AP_SSID "Decoy SoftAP SSID (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
-		prompt_secret AP_PASSPHRASE "Decoy SoftAP WPA2 passphrase (AP_PASSPHRASE, blank for open)" "${AP_PASSPHRASE:-}"
+		prompt_optional AP_PASSPHRASE "Decoy SoftAP WPA2 passphrase (AP_PASSPHRASE, '-' for open)" "${AP_PASSPHRASE:-}"
 		prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
 		ALLOWED_MACS=""
 	fi
 
 	printf '\nSSH key for Dropbear (must be ECDSA or RSA; Ed25519 is rejected by Dropbear 2019.78):\n' >&2
 	printf '  1) Generate (or reuse) an ECDSA nistp256 key pair in keys/mixpad_ecdsa (Recommended)\n' >&2
-	printf '  2) Use openmixpad-fw-d1/mixpad_d1_ecdsa (if present locally)\n' >&2
-	printf '  3) Specify an existing ECDSA/RSA private key path\n' >&2
+	printf '  2) Specify an existing ECDSA/RSA private key (path + filename)\n' >&2
 	default_key_choice="1"
 	key_choice=""
-	if [ -n "${SSH_KEY_FILE:-}" ] && [ "$SSH_KEY_FILE" != "keys/mixpad_ecdsa" ]; then
-		if [ "$SSH_KEY_FILE" = "openmixpad-fw-d1/mixpad_d1_ecdsa" ] && [ -f "$SUBMODULE_DIR/mixpad_d1_ecdsa" ]; then
-			default_key_choice="2"
-		else
-			default_key_choice="3"
-		fi
+	if [ -n "${SSH_KEY_FILE:-}" ] && [ "$SSH_KEY_FILE" != "keys/mixpad_ecdsa" ] && [ -f "$(resolve_path "$SSH_KEY_FILE")" ]; then
+		default_key_choice="2"
 	fi
-	prompt_val key_choice "Choose SSH key option (1/2/3)" "$default_key_choice"
+	prompt_val key_choice "Choose SSH key option (1/2)" "$default_key_choice"
 	case "$key_choice" in
 		1)
 			mkdir -p "$PROV_ROOT/keys"
@@ -179,19 +188,27 @@ else
 			SSH_PUBKEY_FILE="keys/mixpad_ecdsa.pub"
 			;;
 		2)
-			SSH_KEY_FILE="openmixpad-fw-d1/mixpad_d1_ecdsa"
-			SSH_PUBKEY_FILE="openmixpad-fw-d1/mixpad_d1_ecdsa.pub"
-			;;
-		3)
-			prompt_val SSH_KEY_FILE "Path to ECDSA/RSA private key (SSH_KEY_FILE)" "${SSH_KEY_FILE:-keys/mixpad_ecdsa}"
-			prompt_val SSH_PUBKEY_FILE "Path to matching public key (SSH_PUBKEY_FILE)" "${SSH_PUBKEY_FILE:-${SSH_KEY_FILE}.pub}"
+			prompt_val SSH_KEY_FILE "Path and filename of ECDSA/RSA private key (SSH_KEY_FILE)" "${SSH_KEY_FILE:-keys/mixpad_ecdsa}"
+			key_path="$(resolve_path "$SSH_KEY_FILE")"
+			[ -f "$key_path" ] || die "SSH private key not found: $key_path"
+			SSH_PUBKEY_FILE="${SSH_KEY_FILE}.pub"
+			pub_path="$(resolve_path "$SSH_PUBKEY_FILE")"
+			if [ ! -f "$pub_path" ]; then
+				info "Public key $SSH_PUBKEY_FILE not found — deriving it from $SSH_KEY_FILE"
+				if ! ssh-keygen -y -f "$key_path" > "$pub_path"; then
+					rm -f "$pub_path"
+					prompt_val SSH_PUBKEY_FILE "Could not derive public key; specify matching public key path (SSH_PUBKEY_FILE)" "$SSH_PUBKEY_FILE"
+				fi
+			fi
 			;;
 		*)
 			die "invalid choice: $key_choice"
 			;;
 	esac
+	export SSH_KEY_FILE SSH_PUBKEY_FILE
+	resolve_ssh_keys
 
-	prompt_secret ROOT_PASSWORD "Device root password fallback (ROOT_PASSWORD)" "${ROOT_PASSWORD:-mixpad}"
+	prompt_val ROOT_PASSWORD "Device root password fallback (ROOT_PASSWORD)" "${ROOT_PASSWORD:-mixpad}"
 
 	printf '\nTarget Wi-Fi configuration after full provisioning:\n' >&2
 	printf '  1) keep  - Keep existing Wi-Fi credentials on the device (ideal for known-network impersonation)\n' >&2
@@ -213,7 +230,7 @@ else
 		2)
 			TARGET_WIFI_MODE="set"
 			prompt_val TARGET_WIFI_SSID "Target Wi-Fi SSID (TARGET_WIFI_SSID)" "${TARGET_WIFI_SSID:-$AP_SSID}"
-			prompt_secret TARGET_WIFI_PASSPHRASE "Target Wi-Fi passphrase (TARGET_WIFI_PASSPHRASE, blank for open)" "${TARGET_WIFI_PASSPHRASE:-}"
+			prompt_optional TARGET_WIFI_PASSPHRASE "Target Wi-Fi passphrase (TARGET_WIFI_PASSPHRASE, '-' for open)" "${TARGET_WIFI_PASSPHRASE:-}"
 			[ -n "$TARGET_WIFI_SSID" ] || die "TARGET_WIFI_SSID cannot be empty when TARGET_WIFI_MODE=set"
 			;;
 		3)
@@ -239,10 +256,6 @@ else
 		y|Y|yes|YES|1) REPLACE_BOOT_SPLASH="1" ;;
 		*) REPLACE_BOOT_SPLASH="0" ;;
 	esac
-
-	# Validate keys before writing .env
-	export SSH_KEY_FILE SSH_PUBKEY_FILE
-	resolve_ssh_keys
 
 	umask 077
 	cat > "$ENV_FILE" <<EOF
@@ -283,6 +296,11 @@ REPLACE_BOOT_SPLASH=$REPLACE_BOOT_SPLASH
 EOF
 	chmod 600 "$ENV_FILE"
 	info "Wrote $ENV_FILE (mode 600)"
+
+	printf '\n=== Full Configuration Review (%s) ===\n' "$ENV_FILE" >&2
+	cat "$ENV_FILE" >&2
+	printf '========================================================================\n' >&2
+	printf 'Review the configuration above. Re-run ./scripts/init.sh or edit .env to make changes.\n\n' >&2
 fi
 
 info "Init complete. Next step: ./scripts/build.sh"

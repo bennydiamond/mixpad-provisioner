@@ -19,6 +19,7 @@ UPSTREAM_DNS="${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}"
 UPLINK_IFACE="${UPLINK_IFACE:-}"             # set to e.g. eth0 to NAT to the internet
 WIFI_SPOOF_MODE="${WIFI_SPOOF_MODE:-1}"      # 1 = enforce ALLOWED_MACS; 0 = decoy AP (no MAC ACL)
 ALLOWED_MACS="${ALLOWED_MACS:-}"             # comma-separated; used only when WIFI_SPOOF_MODE=1
+CAPTURE_FILE="${CAPTURE_FILE:-}"             # optional filename under /captures for tcpdump pcap
 
 if [ "$WIFI_SPOOF_MODE" = "0" ]; then
   ALLOWED_MACS=""
@@ -95,8 +96,10 @@ log "dnsmasq.conf:"; sed 's/^/    /' "$DNSMASQ_CONF"
 
 cleanup() {
   log "shutting down"
+  [ -n "${TCPDUMP_PID:-}" ] && kill -INT "$TCPDUMP_PID" 2>/dev/null || true
   [ -n "${HOSTAPD_PID:-}" ] && kill "$HOSTAPD_PID" 2>/dev/null || true
   [ -n "${DNSMASQ_PID:-}" ] && kill "$DNSMASQ_PID" 2>/dev/null || true
+  [ -n "${TCPDUMP_PID:-}" ] && wait "$TCPDUMP_PID" 2>/dev/null || true
   ip addr flush dev "$AP_IFACE" 2>/dev/null || true
 }
 trap cleanup INT TERM EXIT
@@ -130,6 +133,16 @@ if [ -n "$UPLINK_IFACE" ]; then
     --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
     || iptables -A FORWARD -i "$UPLINK_IFACE" -o "$AP_IFACE" -m state \
        --state RELATED,ESTABLISHED -j ACCEPT
+fi
+
+# --- optional packet capture -----------------------------------------------
+TCPDUMP_PID=""
+if [ -n "$CAPTURE_FILE" ]; then
+  mkdir -p /captures
+  CAPTURE_PATH="/captures/$CAPTURE_FILE"
+  log "starting packet capture on $AP_IFACE -> $CAPTURE_PATH"
+  tcpdump -Z root -i "$AP_IFACE" -s 0 -U -n -w "$CAPTURE_PATH" &
+  TCPDUMP_PID=$!
 fi
 
 # --- start DHCP + DNS ------------------------------------------------------
