@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for mixpad-provisioner scripts (init.sh, build.sh, run.sh).
+# Shared helpers for mixpad-provisioner scripts (init.sh, build.sh, run.sh, clean.sh).
 # Sourced, not executed directly.
 
 PROV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -181,6 +181,14 @@ Unblock the device MAC(s) on your main Wi-Fi controller and reboot the MixPad â€
 rejoin your main Wi-Fi with its deterministic MAC Client ID (`Option 61`) and full
 OpenMixPad software.
 
+To reclaim disk space once you're done (removing the locally built Docker images, downloaded
+`firmware/`, rendered takeover OTA package, and logs â€” while preserving `.env`, `keys/`, and
+`backups/`):
+```bash
+./scripts/clean.sh --dry-run   # preview what will be removed
+./scripts/clean.sh             # remove generated artifacts (add --submodule if you used --build-firmware)
+```
+
 ## Logs & Troubleshooting
 
 Two upload-ready logs are maintained automatically (with `AP_PASSPHRASE` and `ROOT_PASSWORD`
