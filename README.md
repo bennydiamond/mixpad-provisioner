@@ -90,6 +90,14 @@ resuming an interrupted run — are in the step-by-step guide below.
      it to the latest stock Orvibo firmware while online).
   3. Disable that temporary Wi-Fi, then start `./scripts/run.sh up --release-wifi` on your
      laptop — the MixPad will automatically reconnect to the SoftAP on its own.
+
+  > [!TIP]
+  > **Orvibo app failing to set Wi-Fi on a factory-reset MixPad?** (For example on GrapheneOS
+  > or older phones/iPads.) Use **Matter provisioning** as a fallback — e.g. add the MixPad
+  > through Apple's **Home** app on a recent iPhone/iPad (while connected to the temporary
+  > 2.4 GHz Wi-Fi). Matter writes the Wi-Fi credentials directly to the MixPad, and once it
+  > joins that Wi-Fi you do **not** need to add it to the Orvibo app at all — the takeover
+  > only requires the device to be connected to the target Wi-Fi network.
 - On the MixPad panel, open **Settings → System Update**. Be patient — the device hits
   `lgs.orvibo.com` HTTPS timeouts before falling back to plaintext `homemate.orvibo.com`, so
   the typical cadence is:

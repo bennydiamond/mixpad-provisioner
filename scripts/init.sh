@@ -132,6 +132,8 @@ else
 	printf '  2) Decoy AP mode (WIFI_SPOOF_MODE=0) - Dedicated temporary SSID (disables MAC allowlist)\n' >&2
 	printf '     For factory-new/reset MixPads: pair first on a temporary internet-connected 2.4 GHz\n' >&2
 	printf '     SSID with the same name/passphrase, disable that SSID, then start this SoftAP.\n' >&2
+	printf '     (Hint: if the Orvibo app fails to set Wi-Fi, provision Wi-Fi via Matter e.g. Apple Home;\n' >&2
+	printf '      adding the device to the Orvibo app afterwards is not needed for takeover.)\n' >&2
 	default_spoof_choice="1"
 	[ "${WIFI_SPOOF_MODE:-1}" = "0" ] && default_spoof_choice="2"
 	spoof_choice=""
