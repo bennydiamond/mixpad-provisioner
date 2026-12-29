@@ -4,6 +4,7 @@ packages/*.tar.gz
 keys/
 logs/*.log
 backups/
+captures/
 payload/do_upgrade_oem
 firmware/
 firmware.new/

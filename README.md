@@ -78,17 +78,33 @@ resuming an interrupted run — are in the step-by-step guide below.
   target device MACs (comma-separated) in `ALLOWED_MACS`, and temporarily block those MACs
   on your main Wi-Fi controller (or power off your main AP). Power-cycle the MixPad so it
   joins the laptop softAP.
-- **Factory-reset / never provisioned (`WIFI_SPOOF_MODE=0`, experimental — see [`TODO.md`](TODO.md)):**
-  Choose decoy AP mode in `init.sh` (which disables the MAC allowlist so phones with
-  randomized MACs can join freely), use a dedicated decoy `AP_SSID`, and pair the MixPad via
-  Orvibo's app flow.
-- On the MixPad panel, trigger **Check for update**. Each check takes **~60 seconds** (two
-  30s `lgs.orvibo.com` HTTPS timeouts before falling back to plaintext `homemate.orvibo.com`).
-  Tap **Update** (another ~60s check, then `do_upgrade_oem` runs live as root with no reboot).
-- Check connected devices. A MixPad is recognised by its update requests; once it has downloaded the whole package, each
-  `status` also tries to log in over SSH, and shows the `provision` command when that works:
+- **Factory-reset / never provisioned (`WIFI_SPOOF_MODE=0`, Decoy AP mode):**
+  Initial Orvibo app onboarding requires real internet access to Orvibo's cloud, so a
+  factory-reset MixPad cannot complete initial app pairing directly on the offline/spoofed
+  SoftAP. Instead:
+  1. Choose decoy AP mode in `init.sh` (disables the MAC allowlist) with a temporary SSID
+     (e.g. `Mixpad-OTA`) and WPA2 passphrase.
+  2. Temporarily create a **real internet-connected 2.4 GHz Wi-Fi** (e.g. a temporary SSID
+     on your router/UniFi or a phone hotspot) with that exact same SSID and passphrase, and
+     pair the MixPad via the Orvibo app until it reaches its normal home screen (and update
+     it to the latest stock Orvibo firmware while online).
+  3. Disable that temporary Wi-Fi, then start `./scripts/run.sh up --release-wifi` on your
+     laptop — the MixPad will automatically reconnect to the SoftAP on its own.
+- On the MixPad panel, open **Settings → System Update**. Be patient — the device hits
+  `lgs.orvibo.com` HTTPS timeouts before falling back to plaintext `homemate.orvibo.com`, so
+  the typical cadence is:
+  - **~70 seconds** after joining the SoftAP: first HTTP query hits the kernel channel
+    (`HomeAI_OS_Kernel`, declined).
+  - **~30 seconds later (~1.5–2 minutes total after joining)**: HTTP query hits the app
+    channel (`HomeAI_OS`) and the **Update** button appears on the MixPad LCD (re-enter
+    **Settings → System Update** if it hasn't refreshed).
+  - **~60 seconds** after tapping **Update** before the takeover package downloads.
+  - **~60–90 seconds** after the package downloads before Dropbear SSH opens (`do_upgrade_oem`
+    runs live as root with no reboot).
+- Monitor connected devices and watch it transition to `SSH ready` (pass `--capture` to `up`
+  if you want to record SoftAP traffic to `captures/`):
   ```bash
-  ./scripts/run.sh status
+  ./scripts/run.sh status --watch
   ```
 
 ### 2. One-shot full provisioning
