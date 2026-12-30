@@ -120,7 +120,7 @@ else
 	printf 'Takeover networking mode:\n' >&2
 	printf '  1) SoftAP mode (TAKEOVER_MODE=softap) - This machine broadcasts a 2.4 GHz Wi-Fi AP\n' >&2
 	printf '     with built-in DHCP + DNS + OTA API (requires a Wi-Fi adapter supporting AP mode)\n' >&2
-	printf '  2) Same-Wi-Fi DNS spoofer (TAKEOVER_MODE=dns) - No SoftAP; stay on your existing LAN/Wi-Fi.\n' >&2
+	printf '  2) Same-Wi-Fi DNS spoofer (TAKEOVER_MODE=dns) [UNTESTED] - No SoftAP; stay on your existing LAN/Wi-Fi.\n' >&2
 	printf '     Runs a built-in DNS spoofer (:53) + OTA API (:80). Point your router/DHCP DNS\n' >&2
 	printf '     (or the MixPad'\''s DNS) to this machine'\''s LAN IP.\n' >&2
 	printf '  3) Same-Wi-Fi external DNS (TAKEOVER_MODE=external-dns) [UNTESTED] - No SoftAP, no :53.\n' >&2

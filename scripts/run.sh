@@ -281,7 +281,8 @@ if [ "$cmd" = "up" ]; then
 			info "Stop with './scripts/run.sh down' to flush and finalize the capture."
 		fi
 		if [ "$mode" = "dns" ]; then
-			info "Next steps (same-Wi-Fi DNS spoofer mode):"
+			warn "dns mode is UNTESTED — if the stock MixPad bypasses DHCP-offered DNS or fails to reach $SERVER_IP, use TAKEOVER_MODE=softap instead."
+			info "Next steps (same-Wi-Fi DNS spoofer mode [UNTESTED]):"
 			info "  1. Ensure your host firewall allows incoming TCP ${API_PORT:-80} and UDP/TCP 53."
 			info "  2. Point your router's DHCP DNS server (or per-device DNS for the MixPad) to: $SERVER_IP"
 			info "     (All non-Orvibo queries are forwarded to UPSTREAM_DNS=${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}.)"

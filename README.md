@@ -27,7 +27,7 @@ directly for ongoing updates.
     host, or you'd rather control that by hand. Not automatic on every `up`, since it's a host-wide
     change (it can affect Wi-Fi on the host beyond this toolkit) that should be opt-in, not a
     surprise side effect.
-- **If using `TAKEOVER_MODE=dns` or `TAKEOVER_MODE=external-dns` (same Wi-Fi / no SoftAP; `external-dns` is untested):**
+- **If using `TAKEOVER_MODE=dns` or `TAKEOVER_MODE=external-dns` (same Wi-Fi / no SoftAP — *both untested*):**
   - No Wi-Fi AP mode or NetworkManager release required — works over your existing Wi-Fi or wired Ethernet.
   - Host firewall must allow incoming TCP `80` (and UDP/TCP `53` for `TAKEOVER_MODE=dns`; `dnsmasq`
     binds only `SERVER_IP:53`, so it coexists cleanly with `systemd-resolved` on `127.0.0.53:53`).
@@ -88,7 +88,12 @@ resuming an interrupted run — are in the step-by-step guide below.
 ### 1. Re-enable SSH on each stock MixPad
 Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
 
-- **Same-Wi-Fi DNS spoofer (`TAKEOVER_MODE=dns`, no SoftAP):**
+- **Same-Wi-Fi DNS spoofer (`TAKEOVER_MODE=dns`, no SoftAP — *untested*):**
+  > [!WARNING]
+  > Both same-Wi-Fi DNS modes (`dns` and `external-dns`) are **untested** on real hardware. They
+  > assume stock Orvibo firmware respects DHCP-offered DNS rather than bypassing it with hardcoded
+  > resolvers. If they do not work on your MixPad, fall back to `TAKEOVER_MODE=softap`.
+
   Keep both the MixPad and the provisioner machine on your existing home Wi-Fi/LAN.
   1. In `init.sh`, choose **Same-Wi-Fi DNS spoofer** (`TAKEOVER_MODE=dns`) and confirm
      `SERVER_IP` is this machine's LAN IP.
@@ -100,11 +105,6 @@ Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
   4. Revert your router's DNS setting once takeover/provisioning is finished.
 
 - **Same-Wi-Fi external DNS (`TAKEOVER_MODE=external-dns`, no SoftAP, no `:53` — *untested*):**
-  > [!WARNING]
-  > `external-dns` mode is **untested** on real hardware. It assumes stock Orvibo firmware respects
-  > your network's DNS server rather than bypassing it with hardcoded resolvers. If it does not work
-  > on your MixPad, fall back to `TAKEOVER_MODE=softap`.
-
   If you already run Pi-hole, AdGuard Home, Unbound, or a router with local DNS overrides:
   1. In `init.sh`, choose **Same-Wi-Fi external DNS** (`TAKEOVER_MODE=external-dns`) and confirm
      `SERVER_IP` is this machine's LAN IP.
