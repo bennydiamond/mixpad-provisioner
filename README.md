@@ -16,16 +16,26 @@ directly for ongoing updates.
 
 ## Prerequisites
 
-- Linux laptop with Docker + Compose plugin (`docker compose`)
-- Wi-Fi adapter supporting AP mode (`iw list` → "Supported interface modes" includes `AP`)
-- Port 53 free on `AP_IFACE` (if `systemd-resolved` holds `:53`, set `DNSStubListener=no` in
-  `/etc/systemd/resolved.conf` and restart it)
-- `AP_IFACE` released from NetworkManager before `hostapd` starts, since the two fight over the
-  radio otherwise: pass `run.sh up --release-wifi` (undone by `down --restore-wifi`), or run
-  `nmcli device set <iface> managed no` yourself first if NetworkManager doesn't manage it on your
-  host, or you'd rather control that by hand. Not automatic on every `up`, since it's a host-wide
-  change (it can affect Wi-Fi on the host beyond this toolkit) that should be opt-in, not a
-  surprise side effect.
+- Linux host with Docker + Compose plugin (`docker compose`)
+- **If using `TAKEOVER_MODE=softap` (default):**
+  - Wi-Fi adapter supporting AP mode (`iw list` → "Supported interface modes" includes `AP`)
+  - Port 53 free on `AP_IFACE` (if `systemd-resolved` holds `:53`, set `DNSStubListener=no` in
+    `/etc/systemd/resolved.conf` and restart it)
+  - `AP_IFACE` released from NetworkManager before `hostapd` starts, since the two fight over the
+    radio otherwise: pass `run.sh up --release-wifi` (undone by `down --restore-wifi`), or run
+    `nmcli device set <iface> managed no` yourself first if NetworkManager doesn't manage it on your
+    host, or you'd rather control that by hand. Not automatic on every `up`, since it's a host-wide
+    change (it can affect Wi-Fi on the host beyond this toolkit) that should be opt-in, not a
+    surprise side effect.
+- **If using `TAKEOVER_MODE=dns` or `TAKEOVER_MODE=external-dns` (same Wi-Fi / no SoftAP; `external-dns` is untested):**
+  - No Wi-Fi AP mode or NetworkManager release required — works over your existing Wi-Fi or wired Ethernet.
+  - Host firewall must allow incoming TCP `80` (and UDP/TCP `53` for `TAKEOVER_MODE=dns`; `dnsmasq`
+    binds only `SERVER_IP:53`, so it coexists cleanly with `systemd-resolved` on `127.0.0.53:53`).
+  - Ability to point the MixPad's DNS to `SERVER_IP` (`dns` mode) or add DNS overrides on your
+    router / Pi-hole / AdGuard Home (`external-dns` mode).
+  - **Assumption:** Stock Orvibo firmware must respect the DHCP-offered DNS server and not bypass
+    it with hardcoded external resolvers. If your stock firmware bypasses local DNS, use `softap`
+    mode instead.
 
 ## Quick Start
 
@@ -42,8 +52,11 @@ cd mixpad-provisioner
 #    OTA archive and Docker images (--build-firmware builds the firmware from source)
 ./scripts/build.sh
 
-# 4. Start the softAP + spoofed Orvibo OTA stack
+# 4. Start the takeover stack
+#    SoftAP mode:
 ./scripts/run.sh up --release-wifi
+#    Same-Wi-Fi DNS mode (TAKEOVER_MODE=dns or external-dns):
+./scripts/run.sh up
 ```
 
 Every script supports `-h` / `--help` and prints usage on invalid arguments.
@@ -73,12 +86,40 @@ resuming an interrupted run — are in the step-by-step guide below.
 ## Step-by-Step: Takeover & Provision
 
 ### 1. Re-enable SSH on each stock MixPad
-- **Already on your home Wi-Fi (`WIFI_SPOOF_MODE=1`, field-verified):** In `init.sh`, choose
-  Wi-Fi spoof mode, set `AP_SSID` and `AP_PASSPHRASE` to match your real Wi-Fi, list all
+Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
+
+- **Same-Wi-Fi DNS spoofer (`TAKEOVER_MODE=dns`, no SoftAP):**
+  Keep both the MixPad and the provisioner machine on your existing home Wi-Fi/LAN.
+  1. In `init.sh`, choose **Same-Wi-Fi DNS spoofer** (`TAKEOVER_MODE=dns`) and confirm
+     `SERVER_IP` is this machine's LAN IP.
+  2. Run `./scripts/build.sh` and `./scripts/run.sh up` — this starts `takeover-dns` (DNS-only
+     `dnsmasq` on `SERVER_IP:53`, forwarding all non-Orvibo queries to `UPSTREAM_DNS`) and
+     `takeover-api` on `:80`.
+  3. Point your router's DHCP DNS server (or per-device DNS for the MixPad, if supported) to
+     `SERVER_IP`. Power-cycle or reconnect the MixPad so it picks up the new DNS server.
+  4. Revert your router's DNS setting once takeover/provisioning is finished.
+
+- **Same-Wi-Fi external DNS (`TAKEOVER_MODE=external-dns`, no SoftAP, no `:53` — *untested*):**
+  > [!WARNING]
+  > `external-dns` mode is **untested** on real hardware. It assumes stock Orvibo firmware respects
+  > your network's DNS server rather than bypassing it with hardcoded resolvers. If it does not work
+  > on your MixPad, fall back to `TAKEOVER_MODE=softap`.
+
+  If you already run Pi-hole, AdGuard Home, Unbound, or a router with local DNS overrides:
+  1. In `init.sh`, choose **Same-Wi-Fi external DNS** (`TAKEOVER_MODE=external-dns`) and confirm
+     `SERVER_IP` is this machine's LAN IP.
+  2. Run `./scripts/build.sh` and `./scripts/run.sh up` — this starts **only** `takeover-api`
+     on `:80`.
+  3. Add DNS `A` overrides on your DNS server pointing `lgs.orvibo.com`, `homemate.orvibo.com`,
+     and `download.orvibo.com` to `SERVER_IP`.
+  4. Remove those DNS overrides once takeover/provisioning is finished.
+
+- **SoftAP — already on your home Wi-Fi (`TAKEOVER_MODE=softap`, `WIFI_SPOOF_MODE=1`, field-verified):** In `init.sh`, choose
+  SoftAP + Wi-Fi spoof mode, set `AP_SSID` and `AP_PASSPHRASE` to match your real Wi-Fi, list all
   target device MACs (comma-separated) in `ALLOWED_MACS`, and temporarily block those MACs
   on your main Wi-Fi controller (or power off your main AP). Power-cycle the MixPad so it
   joins the laptop softAP.
-- **Factory-reset / never provisioned (`WIFI_SPOOF_MODE=0`, Decoy AP mode):**
+- **SoftAP — factory-reset / never provisioned (`TAKEOVER_MODE=softap`, `WIFI_SPOOF_MODE=0`, Decoy AP mode):**
   Initial Orvibo app onboarding requires real internet access to Orvibo's cloud, so a
   factory-reset MixPad cannot complete initial app pairing directly on the offline/spoofed
   SoftAP. Instead:

@@ -103,9 +103,12 @@ if [ "$non_interactive" = 1 ]; then
 		info "Created $ENV_FILE from .env.example (edit it before running scripts/build.sh)"
 	fi
 	load_env
-	validate_mac_list "${ALLOWED_MACS:-}" || die "invalid MAC address in ALLOWED_MACS"
+	mode="$(takeover_mode)"
+	if [ "$mode" = "softap" ]; then
+		validate_mac_list "${ALLOWED_MACS:-}" || die "invalid MAC address in ALLOWED_MACS"
+	fi
 	resolve_ssh_keys
-	info ".env validated (SSH key: $SSH_KEY_PATH)"
+	info ".env validated (mode: $mode, SSH key: $SSH_KEY_PATH)"
 else
 	load_env
 
@@ -114,55 +117,123 @@ else
 	printf 'before attempting takeover or provisioning with this tool.\n' >&2
 	printf 'Press Enter to accept the [default] value.\n\n' >&2
 
-	wifi_list="$(list_wifi_ifaces | paste -sd', ' -)"
-	other_list="$(list_other_ifaces | paste -sd', ' -)"
-	default_wifi="${AP_IFACE:-$(list_wifi_ifaces | head -n1)}"
-	default_wifi="${default_wifi:-wlan0}"
-	default_uplink="${UPLINK_IFACE:-$(list_other_ifaces | head -n1)}"
-
-	[ -n "$wifi_list" ] && printf 'Detected Wi-Fi interfaces: %s\n' "$wifi_list" >&2
-	prompt_val AP_IFACE "SoftAP Wi-Fi interface (AP_IFACE)" "$default_wifi"
-
-	[ -n "$other_list" ] && printf 'Detected wired/other interfaces: %s\n' "$other_list" >&2
-	prompt_optional UPLINK_IFACE "Optional uplink interface to NAT internet to SoftAP clients (UPLINK_IFACE, '-' for none)" "$default_uplink"
-
-	printf '\nSoftAP operating mode:\n' >&2
-	printf '  1) Wi-Fi spoof mode (WIFI_SPOOF_MODE=1) - Impersonate your existing home Wi-Fi\n' >&2
-	printf '     (enables MAC allowlist so only your target MixPad(s) join)\n' >&2
-	printf '  2) Decoy AP mode (WIFI_SPOOF_MODE=0) - Dedicated temporary SSID (disables MAC allowlist)\n' >&2
-	printf '     For factory-new/reset MixPads: pair first on a temporary internet-connected 2.4 GHz\n' >&2
-	printf '     SSID with the same name/passphrase, disable that SSID, then start this SoftAP.\n' >&2
-	printf '     (Hint: if the Orvibo app fails to set Wi-Fi, provision Wi-Fi via Matter e.g. Apple Home;\n' >&2
-	printf '      adding the device to the Orvibo app afterwards is not needed for takeover.)\n' >&2
-	default_spoof_choice="1"
-	[ "${WIFI_SPOOF_MODE:-1}" = "0" ] && default_spoof_choice="2"
-	spoof_choice=""
-	prompt_val spoof_choice "Choose SoftAP mode (1/2)" "$default_spoof_choice"
-	case "$spoof_choice" in
-		1) WIFI_SPOOF_MODE="1" ;;
-		2) WIFI_SPOOF_MODE="0" ;;
-		*) die "invalid choice: $spoof_choice" ;;
+	printf 'Takeover networking mode:\n' >&2
+	printf '  1) SoftAP mode (TAKEOVER_MODE=softap) - This machine broadcasts a 2.4 GHz Wi-Fi AP\n' >&2
+	printf '     with built-in DHCP + DNS + OTA API (requires a Wi-Fi adapter supporting AP mode)\n' >&2
+	printf '  2) Same-Wi-Fi DNS spoofer (TAKEOVER_MODE=dns) - No SoftAP; stay on your existing LAN/Wi-Fi.\n' >&2
+	printf '     Runs a built-in DNS spoofer (:53) + OTA API (:80). Point your router/DHCP DNS\n' >&2
+	printf '     (or the MixPad'\''s DNS) to this machine'\''s LAN IP.\n' >&2
+	printf '  3) Same-Wi-Fi external DNS (TAKEOVER_MODE=external-dns) [UNTESTED] - No SoftAP, no :53.\n' >&2
+	printf '     Runs only the OTA API (:80); configure DNS overrides for Orvibo OTA domains\n' >&2
+	printf '     directly on your router, Pi-hole, or AdGuard Home.\n' >&2
+	printf '  (Note: Modes 2 & 3 assume the stock MixPad uses the DHCP-offered DNS server.)\n' >&2
+	default_mode_choice="1"
+	case "${TAKEOVER_MODE:-softap}" in
+		dns) default_mode_choice="2" ;;
+		external-dns) default_mode_choice="3" ;;
+	esac
+	mode_choice=""
+	prompt_val mode_choice "Choose takeover mode (1/2/3)" "$default_mode_choice"
+	case "$mode_choice" in
+		1) TAKEOVER_MODE="softap" ;;
+		2) TAKEOVER_MODE="dns" ;;
+		3) TAKEOVER_MODE="external-dns" ;;
+		*) die "invalid choice: $mode_choice" ;;
 	esac
 
-	if [ "$WIFI_SPOOF_MODE" = "1" ]; then
-		printf '\nEnter your real home Wi-Fi SSID/passphrase and list target MixPad MAC(s).\n' >&2
-		printf 'Remember to temporarily block those MAC(s) on your main AP during takeover.\n' >&2
-		prompt_val AP_SSID "Home Wi-Fi SSID to impersonate (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
-		prompt_val AP_PASSPHRASE "Home Wi-Fi WPA2 passphrase (AP_PASSPHRASE)" "${AP_PASSPHRASE:-}"
-		prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
+	if [ "$TAKEOVER_MODE" = "softap" ]; then
+		wifi_list="$(list_wifi_ifaces | paste -sd', ' -)"
+		other_list="$(list_other_ifaces | paste -sd', ' -)"
+		default_wifi="${AP_IFACE:-$(list_wifi_ifaces | head -n1)}"
+		default_wifi="${default_wifi:-wlan0}"
+		default_uplink="${UPLINK_IFACE:-$(list_other_ifaces | head -n1)}"
+
+		[ -n "$wifi_list" ] && printf '\nDetected Wi-Fi interfaces: %s\n' "$wifi_list" >&2
+		prompt_val AP_IFACE "SoftAP Wi-Fi interface (AP_IFACE)" "$default_wifi"
+
+		[ -n "$other_list" ] && printf 'Detected wired/other interfaces: %s\n' "$other_list" >&2
+		prompt_optional UPLINK_IFACE "Optional uplink interface to NAT internet to SoftAP clients (UPLINK_IFACE, '-' for none)" "$default_uplink"
+
+		printf '\nSoftAP operating mode:\n' >&2
+		printf '  1) Wi-Fi spoof mode (WIFI_SPOOF_MODE=1) - Impersonate your existing home Wi-Fi\n' >&2
+		printf '     (enables MAC allowlist so only your target MixPad(s) join)\n' >&2
+		printf '  2) Decoy AP mode (WIFI_SPOOF_MODE=0) - Dedicated temporary SSID (disables MAC allowlist)\n' >&2
+		printf '     For factory-new/reset MixPads: pair first on a temporary internet-connected 2.4 GHz\n' >&2
+		printf '     SSID with the same name/passphrase, disable that SSID, then start this SoftAP.\n' >&2
+		printf '     (Hint: if the Orvibo app fails to set Wi-Fi, provision Wi-Fi via Matter e.g. Apple Home;\n' >&2
+		printf '      adding the device to the Orvibo app afterwards is not needed for takeover.)\n' >&2
+		default_spoof_choice="1"
+		[ "${WIFI_SPOOF_MODE:-1}" = "0" ] && default_spoof_choice="2"
+		spoof_choice=""
+		prompt_val spoof_choice "Choose SoftAP mode (1/2)" "$default_spoof_choice"
+		case "$spoof_choice" in
+			1) WIFI_SPOOF_MODE="1" ;;
+			2) WIFI_SPOOF_MODE="0" ;;
+			*) die "invalid choice: $spoof_choice" ;;
+		esac
+
+		if [ "$WIFI_SPOOF_MODE" = "1" ]; then
+			printf '\nEnter your real home Wi-Fi SSID/passphrase and list target MixPad MAC(s).\n' >&2
+			printf 'Remember to temporarily block those MAC(s) on your main AP during takeover.\n' >&2
+			prompt_val AP_SSID "Home Wi-Fi SSID to impersonate (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
+			prompt_val AP_PASSPHRASE "Home Wi-Fi WPA2 passphrase (AP_PASSPHRASE)" "${AP_PASSPHRASE:-}"
+			prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
+			while true; do
+				prompt_val ALLOWED_MACS "Allowed MixPad MAC(s), comma-separated (ALLOWED_MACS)" "${ALLOWED_MACS:-}"
+				if validate_mac_list "$ALLOWED_MACS"; then
+					break
+				fi
+				warn "Invalid MAC format — expected XX:XX:XX:XX:XX:XX (comma-separated for multiple devices)."
+			done
+		else
+			printf '\nDedicated decoy AP mode: MAC allowlist will be disabled.\n' >&2
+			prompt_val AP_SSID "Decoy SoftAP SSID (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
+			prompt_optional AP_PASSPHRASE "Decoy SoftAP WPA2 passphrase (AP_PASSPHRASE, '-' for open)" "${AP_PASSPHRASE:-}"
+			prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
+			ALLOWED_MACS=""
+		fi
+
+		if [ -z "${SERVER_IP:-}" ] || [ "${TAKEOVER_MODE:-softap}" = "softap" ]; then
+			# Keep SoftAP gateway default unless user explicitly customized a 10.x/172.x/192.x gateway for SoftAP.
+			if [ -z "${SERVER_IP:-}" ] || is_local_ip "$SERVER_IP"; then
+				SERVER_IP="10.201.126.1"
+			fi
+		fi
+		SPOOF_DOMAINS="${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}"
+		UPSTREAM_DNS="${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}"
+	else
+		detected_ip="$(detect_lan_ip)"
+		default_server_ip="${SERVER_IP:-}"
+		if [ -z "$default_server_ip" ] || [ "$default_server_ip" = "10.201.126.1" ]; then
+			default_server_ip="$detected_ip"
+		fi
+		printf '\nSame-Wi-Fi (%s) mode — no SoftAP will be started.\n' "$TAKEOVER_MODE" >&2
+		[ -n "$detected_ip" ] && printf 'Detected LAN IPv4 address: %s\n' "$detected_ip" >&2
 		while true; do
-			prompt_val ALLOWED_MACS "Allowed MixPad MAC(s), comma-separated (ALLOWED_MACS)" "${ALLOWED_MACS:-}"
-			if validate_mac_list "$ALLOWED_MACS"; then
+			prompt_val SERVER_IP "This machine's LAN IPv4 address reachable by the MixPad (SERVER_IP)" "$default_server_ip"
+			if printf '%s' "$SERVER_IP" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+				if ! is_local_ip "$SERVER_IP"; then
+					warn "$SERVER_IP is not currently assigned to a local interface on this machine."
+				fi
 				break
 			fi
-			warn "Invalid MAC format — expected XX:XX:XX:XX:XX:XX (comma-separated for multiple devices)."
+			warn "Invalid IPv4 address: $SERVER_IP"
 		done
-	else
-		printf '\nDedicated decoy AP mode: MAC allowlist will be disabled.\n' >&2
-		prompt_val AP_SSID "Decoy SoftAP SSID (AP_SSID)" "${AP_SSID:-MixPad-OTA}"
-		prompt_optional AP_PASSPHRASE "Decoy SoftAP WPA2 passphrase (AP_PASSPHRASE, '-' for open)" "${AP_PASSPHRASE:-}"
-		prompt_val AP_CHANNEL "SoftAP 2.4 GHz channel (AP_CHANNEL)" "${AP_CHANNEL:-6}"
-		ALLOWED_MACS=""
+		prompt_val SPOOF_DOMAINS "Orvibo domains to redirect to $SERVER_IP (SPOOF_DOMAINS)" "${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}"
+		if [ "$TAKEOVER_MODE" = "dns" ]; then
+			printf 'Upstream DNS for all non-Orvibo queries (do NOT set to your router if your router forwards to this machine).\n' >&2
+			prompt_val UPSTREAM_DNS "Upstream DNS servers, comma-separated (UPSTREAM_DNS)" "${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}"
+		else
+			UPSTREAM_DNS="${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}"
+		fi
+		# Preserve any existing SoftAP values in .env without prompting for them.
+		AP_IFACE="${AP_IFACE:-}"
+		WIFI_SPOOF_MODE="${WIFI_SPOOF_MODE:-1}"
+		AP_SSID="${AP_SSID:-MixPad-OTA}"
+		AP_PASSPHRASE="${AP_PASSPHRASE:-}"
+		AP_CHANNEL="${AP_CHANNEL:-6}"
+		ALLOWED_MACS="${ALLOWED_MACS:-}"
+		UPLINK_IFACE="${UPLINK_IFACE:-}"
 	fi
 
 	printf '\nSSH key for Dropbear (must be ECDSA or RSA; Ed25519 is rejected by Dropbear 2019.78):\n' >&2
@@ -261,18 +332,23 @@ else
 	cat > "$ENV_FILE" <<EOF
 # Generated by scripts/init.sh on $(_ts). Do not commit (.gitignore excludes .env).
 
-# --- SoftAP & Networking ---
+# --- Takeover Mode (softap | dns | external-dns) ---
+TAKEOVER_MODE=$TAKEOVER_MODE
+
+# --- Networking & DNS ---
+SERVER_IP=${SERVER_IP:-10.201.126.1}
+SPOOF_DOMAINS=${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}
+UPSTREAM_DNS=${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}
+
+# --- SoftAP (used only when TAKEOVER_MODE=softap) ---
 AP_IFACE=$AP_IFACE
 WIFI_SPOOF_MODE=$WIFI_SPOOF_MODE
 AP_SSID=$AP_SSID
 AP_PASSPHRASE=$AP_PASSPHRASE
 AP_CHANNEL=$AP_CHANNEL
 ALLOWED_MACS=$ALLOWED_MACS
-SERVER_IP=${SERVER_IP:-10.201.126.1}
 DHCP_START=${DHCP_START:-10.201.126.50}
 DHCP_END=${DHCP_END:-10.201.126.150}
-SPOOF_DOMAINS=${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}
-UPSTREAM_DNS=${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}
 UPLINK_IFACE=$UPLINK_IFACE
 
 # --- OTA API ---

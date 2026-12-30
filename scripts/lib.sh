@@ -144,3 +144,35 @@ validate_mac_list() {
 	IFS="$old_ifs"
 	return 0
 }
+
+# Normalize and validate TAKEOVER_MODE (softap | dns | external-dns).
+# Defaults to 'softap' for backwards compatibility with existing .env files.
+takeover_mode() {
+	local mode="${1:-${TAKEOVER_MODE:-softap}}"
+	case "$mode" in
+		softap|dns|external-dns) printf '%s\n' "$mode" ;;
+		*) die "invalid TAKEOVER_MODE '$mode' (expected softap, dns, or external-dns)" ;;
+	esac
+}
+
+# Detect this machine's primary non-loopback LAN IPv4 address.
+detect_lan_ip() {
+	local ip=""
+	if command -v ip >/dev/null 2>&1; then
+		ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "src") { print $(i+1); exit }}')"
+		if [ -z "$ip" ]; then
+			ip="$(ip -o -4 addr show scope global 2>/dev/null | awk '!/ (docker|br-|veth|virbr)/ { sub(/\/.*/, "", $4); print $4; exit }')"
+		fi
+	fi
+	if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
+		ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+	fi
+	printf '%s\n' "$ip"
+}
+
+# Return 0 if IPv4 address is assigned to any local interface (or if `ip` is unavailable).
+is_local_ip() {
+	local target="$1"
+	command -v ip >/dev/null 2>&1 || return 0
+	ip -o -4 addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$target"
+}

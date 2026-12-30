@@ -175,12 +175,23 @@ fi
 info "Built $out ($size bytes, md5=$md5)"
 
 # --- 3. Build takeover Docker images -----------------------------------------
-info "Step 3/3: Building takeover Docker images (softap, api)..."
+mode="$(takeover_mode)"
+dc_profile_args=()
+case "$mode" in
+	softap)       dc_profile_args=(--profile softap); img_desc="softap, api" ;;
+	dns)          dc_profile_args=(--profile dns);    img_desc="dns, api" ;;
+	external-dns) dc_profile_args=();                 img_desc="api" ;;
+esac
+info "Step 3/3: Building takeover Docker images ($img_desc for TAKEOVER_MODE=$mode)..."
 if [ "$no_cache" = 1 ]; then
-	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" build --no-cache
+	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "${dc_profile_args[@]}" build --no-cache
 else
-	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" build
+	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "${dc_profile_args[@]}" build
 fi
 
 info "Build complete. Log saved to $PROV_LOG_FILE"
-info "Next step: ./scripts/run.sh up"
+if [ "$mode" = "softap" ]; then
+	info "Next step: ./scripts/run.sh up --release-wifi"
+else
+	info "Next step: ./scripts/run.sh up"
+fi

@@ -9,12 +9,14 @@
 #   scripts/run.sh <COMMAND> [OPTIONS]
 #
 # Commands:
-#   up [OPTIONS]               Start takeover softAP + OTA API containers
-#                              Options: --release-wifi, --capture, --capture-file NAME
+#   up [OPTIONS]               Start takeover stack (mode from TAKEOVER_MODE in .env:
+#                              softap, dns, or external-dns)
+#                              Options: --mode MODE, --release-wifi, --capture,
+#                                       --capture-file NAME
 #   down [--restore-wifi]      Stop takeover containers (optionally restore Wi-Fi)
-#   status [--watch]           Show container status, DHCP leases, and OTA logs
+#   status [--watch]           Show container status, detected clients/leases, and OTA logs
 #                              (--watch refreshes every 5s until Ctrl-C)
-#   logs [softap|api]          Follow container logs
+#   logs [softap|dns|api]      Follow container logs
 #   provision [OPTIONS]        Convert a stock-with-SSH MixPad to full OpenMixPad
 #   splash [OPTIONS]           Replace U-Boot & Linux boot splashes on an already-provisioned MixPad
 #   block-ota [OPTIONS]        Neutralize the stock Orvibo OTA updater on a takeover device
@@ -22,7 +24,7 @@
 #
 # Provision / splash / block-ota options:
 #   --device USER@HOST         Target device (e.g. root@10.201.126.83). If omitted,
-#                              lists active DHCP leases from takeover-softap.
+#                              lists active DHCP leases / detected LAN clients.
 #   --identity FILE            SSH private key (default: SSH_KEY_FILE in .env)
 #   --dry-run                  Print every planned phase without touching the device
 #   --yes                      Skip interactive confirmation prompt
@@ -70,8 +72,28 @@ case "$cmd" in
 	*) usage_error "$0" "unknown command: $cmd" ;;
 esac
 
-dc() {
-	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "$@"
+dc_all() {
+	docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" --profile softap --profile dns "$@"
+}
+
+dc_mode() {
+	local mode="$1"; shift
+	case "$mode" in
+		softap)       docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" --profile softap "$@" ;;
+		dns)          docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" --profile dns "$@" ;;
+		external-dns) docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" "$@" ;;
+	esac
+}
+
+get_active_capture() {
+	local ctr cap=""
+	for ctr in takeover-softap takeover-dns; do
+		cap="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$ctr" 2>/dev/null | sed -n 's/^CAPTURE_FILE=//p' || true)"
+		if [ -n "$cap" ]; then
+			printf '%s\n' "$cap"
+			return 0
+		fi
+	done
 }
 
 # device_state IP MAC HOST ACKS REQUESTS: how far the device got, or nothing when it isn't a MixPad.
@@ -131,6 +153,36 @@ show_leases() {
 		else
 			info "No DHCP leases yet on takeover-softap."
 		fi
+	elif docker ps --format '{{.Names}}' 2>/dev/null | grep -Eqx 'takeover-dns|takeover-api'; then
+		local requests="" dns_logs="" domain_re="" dns_ips="" api_ips="" all_ips="" ip state ready=""
+		if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-api'; then
+			requests="$(docker logs takeover-api 2>&1 || true)"
+			api_ips="$(printf '%s\n' "$requests" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) - .*/\1/p' || true)"
+		fi
+		if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-dns'; then
+			dns_logs="$(docker logs takeover-dns 2>&1 || true)"
+			domain_re="$(printf '%s' "${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}" | sed 's/\./\\./g; s/,/|/g; s/ //g')"
+			dns_ips="$(printf '%s\n' "$dns_logs" | grep -E "query\[A.* ($domain_re) from " | sed -nE 's/.* from ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' || true)"
+		fi
+		all_ips="$(printf '%s\n%s\n' "$dns_ips" "$api_ips" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u || true)"
+		if [ -n "$all_ips" ]; then
+			info "Detected Orvibo/MixPad clients (same-Wi-Fi DNS mode):"
+			while read -r ip; do
+				[ -z "$ip" ] && continue
+				printf '  %-16s\n' "$ip"
+				state="$(device_state "$ip" "" "" "" "$requests")"
+				if [ -z "$state" ]; then
+					state="Orvibo device: DNS redirected — waiting for HTTP OTA check (~1.5-2 min after opening System Update)"
+				fi
+				printf '      ==> %s\n' "$state"
+				case "$state" in *"SSH ready") ready="$ready $ip" ;; esac
+			done <<< "$all_ips"
+			for ip in $ready; do
+				info "Ready to convert: ./scripts/run.sh provision --device root@$ip"
+			done
+		else
+			info "No Orvibo/MixPad clients seen yet (waiting for DNS/HTTP OTA requests on ${SERVER_IP:-<SERVER_IP>})."
+		fi
 	fi
 }
 
@@ -138,11 +190,15 @@ show_leases() {
 # Subcommands: up / down / status / logs
 # ============================================================================
 if [ "$cmd" = "up" ]; then
+	mode_override=""
 	release_wifi=0
 	capture=0
 	capture_file=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
+			--mode)
+				[ $# -ge 2 ] || usage_error "$0" "--mode requires softap, dns, or external-dns"
+				mode_override="$2"; shift ;;
 			--release-wifi) release_wifi=1 ;;
 			--capture) capture=1 ;;
 			--capture-file)
@@ -156,9 +212,14 @@ if [ "$cmd" = "up" ]; then
 	done
 	need_docker
 	require_env
+	mode="$(takeover_mode "${mode_override:-${TAKEOVER_MODE:-softap}}")"
 	if [ "$capture" = 1 ]; then
-		if [ -z "$capture_file" ]; then
-			capture_file="softap-$(date -u '+%Y%m%d-%H%M%SZ').pcap"
+		if [ "$mode" = "external-dns" ]; then
+			warn "--capture is not supported in external-dns mode (only takeover-api runs); ignoring."
+			capture=0
+			capture_file=""
+		elif [ -z "$capture_file" ]; then
+			capture_file="${mode}-$(date -u '+%Y%m%d-%H%M%SZ').pcap"
 		else
 			capture_file="$(basename "$capture_file")"
 			case "$capture_file" in
@@ -167,29 +228,78 @@ if [ "$cmd" = "up" ]; then
 			esac
 		fi
 	fi
-	init_log run "up release_wifi=$release_wifi capture=$capture capture_file=$capture_file"
+	init_log run "up mode=$mode release_wifi=$release_wifi capture=$capture capture_file=$capture_file"
 	pkg="$PROV_ROOT/packages/${PACKAGE_NAME:-HomeAI_OS_takeover_OTA.tar.gz}"
 	[ -f "$pkg" ] || die "takeover package not found: $pkg — run ./scripts/build.sh first"
 	mkdir -p "$PROV_ROOT/captures"
-	if [ "$release_wifi" = 1 ]; then
-		if command -v nmcli >/dev/null 2>&1; then
-			info "Releasing ${AP_IFACE} from NetworkManager..."
-			nmcli device set "$AP_IFACE" managed no || warn "nmcli returned non-zero (try sudo nmcli device set $AP_IFACE managed no)"
-		else
-			warn "nmcli not found; ensure ${AP_IFACE} is unmanaged before hostapd starts"
+
+	if [ "$mode" = "softap" ]; then
+		if [ "$release_wifi" = 1 ]; then
+			if command -v nmcli >/dev/null 2>&1; then
+				info "Releasing ${AP_IFACE} from NetworkManager..."
+				nmcli device set "$AP_IFACE" managed no || warn "nmcli returned non-zero (try sudo nmcli device set $AP_IFACE managed no)"
+			else
+				warn "nmcli not found; ensure ${AP_IFACE} is unmanaged before hostapd starts"
+			fi
 		fi
+		# Stop takeover-dns if switching from dns mode so :53 is free.
+		docker rm -f takeover-dns >/dev/null 2>&1 || true
+		info "Starting takeover containers (softap + api)..."
+		CAPTURE_FILE="$capture_file" dc_mode softap up -d --remove-orphans
+		dc_all ps
+		info "Takeover stack is up (mode=softap)."
+		if [ "$capture" = 1 ]; then
+			info "Packet capture enabled: captures/$capture_file"
+			info "Stop with './scripts/run.sh down' to flush and finalize the capture."
+		fi
+		info "Next: join your stock MixPad(s) to '${AP_SSID:-MixPad-OTA}' and open Settings -> System Update."
+	else
+		if [ "$release_wifi" = 1 ]; then
+			warn "--release-wifi is only used in softap mode; leaving Wi-Fi managed by NetworkManager."
+		fi
+		[ -n "${SERVER_IP:-}" ] || die "SERVER_IP must be set to this machine's LAN IP in .env for TAKEOVER_MODE=$mode"
+		if [ "$SERVER_IP" = "10.201.126.1" ] && ! is_local_ip "$SERVER_IP"; then
+			die "SERVER_IP is still set to the SoftAP default (10.201.126.1). Set SERVER_IP in .env to this machine's LAN IP (detected: $(detect_lan_ip))."
+		fi
+		if ! is_local_ip "$SERVER_IP"; then
+			warn "SERVER_IP=$SERVER_IP does not match any local IPv4 address on this machine."
+		fi
+		# Stop takeover-softap if switching from softap mode so :53 is free.
+		docker rm -f takeover-softap >/dev/null 2>&1 || true
+		if [ "$mode" = "dns" ]; then
+			info "Starting takeover containers (dns + api) on ${SERVER_IP}..."
+			CAPTURE_FILE="$capture_file" dc_mode dns up -d --remove-orphans
+		else
+			docker rm -f takeover-dns >/dev/null 2>&1 || true
+			info "Starting takeover container (api only) for external DNS redirect -> ${SERVER_IP}..."
+			dc_mode external-dns up -d --remove-orphans
+		fi
+		dc_all ps
+		info "Takeover stack is up (mode=$mode, SERVER_IP=$SERVER_IP)."
+		if [ "$capture" = 1 ]; then
+			info "Packet capture enabled: captures/$capture_file"
+			info "Stop with './scripts/run.sh down' to flush and finalize the capture."
+		fi
+		if [ "$mode" = "dns" ]; then
+			info "Next steps (same-Wi-Fi DNS spoofer mode):"
+			info "  1. Ensure your host firewall allows incoming TCP ${API_PORT:-80} and UDP/TCP 53."
+			info "  2. Point your router's DHCP DNS server (or per-device DNS for the MixPad) to: $SERVER_IP"
+			info "     (All non-Orvibo queries are forwarded to UPSTREAM_DNS=${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}.)"
+			info "  3. Power-cycle/reconnect the MixPad if it has a cached DHCP lease, then open Settings -> System Update."
+		else
+			warn "external-dns mode is UNTESTED — if the stock MixPad bypasses local DNS or fails to reach $SERVER_IP, use TAKEOVER_MODE=softap instead."
+			info "Next steps (same-Wi-Fi external DNS mode [UNTESTED]):"
+			info "  1. Ensure your host firewall allows incoming TCP ${API_PORT:-80}."
+			info "  2. Add DNS A-record overrides on your router / Pi-hole / AdGuard Home:"
+			for d in $(printf '%s' "${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}" | tr ',' ' '); do
+				[ -n "$d" ] && info "       $d -> $SERVER_IP"
+			done
+			info "  3. Open Settings -> System Update on the MixPad."
+		fi
+		info "  (Assumes stock Orvibo firmware respects DHCP-offered DNS and does not bypass it.)"
 	fi
-	info "Starting takeover containers (softap + api)..."
-	CAPTURE_FILE="$capture_file" dc up -d
-	dc ps
-	info "Takeover stack is up."
-	if [ "$capture" = 1 ]; then
-		info "Packet capture enabled: captures/$capture_file"
-		info "Stop with './scripts/run.sh down' to flush and finalize the capture."
-	fi
-	info "Next: join your stock MixPad(s) to '${AP_SSID:-MixPad-OTA}' and open Settings -> System Update."
 	info "Timing (be patient — the device hits lgs.orvibo.com HTTPS timeouts before falling back to HTTP):"
-	info "  - Update button appears on LCD: ~1.5-2 min after joining the SoftAP"
+	info "  - Update button appears on LCD: ~1.5-2 min"
 	info "  - Package downloads after tapping Update: ~60s"
 	info "  - SSH opens after package download: ~60-90s"
 	info "Monitor live with: ./scripts/run.sh status --watch"
@@ -208,19 +318,28 @@ if [ "$cmd" = "down" ]; then
 	done
 	need_docker
 	require_env
-	init_log run "down"
-	active_capture="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' takeover-softap 2>/dev/null | sed -n 's/^CAPTURE_FILE=//p' || true)"
+	mode="$(takeover_mode)"
+	init_log run "down mode=$mode"
+	active_capture="$(get_active_capture || true)"
 	info "Stopping takeover containers..."
-	dc down
+	dc_all down --remove-orphans
 	if [ -n "$active_capture" ] && [ -f "$PROV_ROOT/captures/$active_capture" ]; then
 		cap_size="$(wc -c < "$PROV_ROOT/captures/$active_capture")"
 		info "Saved packet capture: captures/$active_capture ($cap_size bytes)"
 	fi
 	if [ "$restore_wifi" = 1 ] && command -v nmcli >/dev/null 2>&1; then
-		info "Restoring ${AP_IFACE} to NetworkManager..."
-		nmcli device set "$AP_IFACE" managed yes || warn "nmcli returned non-zero"
+		if [ -n "${AP_IFACE:-}" ]; then
+			info "Restoring ${AP_IFACE} to NetworkManager..."
+			nmcli device set "$AP_IFACE" managed yes || warn "nmcli returned non-zero"
+		else
+			warn "--restore-wifi requested but AP_IFACE is empty in .env"
+		fi
 	fi
-	info "Takeover stack stopped. Remember to unblock device MAC(s) on your main Wi-Fi AP."
+	if [ "$mode" = "softap" ]; then
+		info "Takeover stack stopped. Remember to unblock device MAC(s) on your main Wi-Fi AP."
+	else
+		info "Takeover stack stopped. Remember to revert your router/DHCP DNS setting or DNS overrides."
+	fi
 	exit 0
 fi
 
@@ -239,8 +358,8 @@ if [ "$cmd" = "status" ]; then
 	resolve_ssh_keys
 
 	print_status() {
-		dc ps
-		active_capture="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' takeover-softap 2>/dev/null | sed -n 's/^CAPTURE_FILE=//p' || true)"
+		dc_all ps
+		active_capture="$(get_active_capture || true)"
 		if [ -n "$active_capture" ]; then
 			if [ -f "$PROV_ROOT/captures/$active_capture" ]; then
 				cap_size="$(wc -c < "$PROV_ROOT/captures/$active_capture")"
@@ -275,7 +394,7 @@ if [ "$cmd" = "logs" ]; then
 	svc=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			softap|api) svc="$1" ;;
+			softap|dns|api) svc="$1" ;;
 			-h|--help) show_help "$0"; exit 0 ;;
 			*) usage_error "$0" "unknown argument for 'logs': $1" ;;
 		esac
@@ -284,9 +403,9 @@ if [ "$cmd" = "logs" ]; then
 	need_docker
 	require_env
 	if [ -n "$svc" ]; then
-		exec docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" logs -f "$svc"
+		exec docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" --profile softap --profile dns logs -f "$svc"
 	else
-		exec docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" logs -f
+		exec docker compose -f "$PROV_ROOT/docker-compose.yml" --env-file "$ENV_FILE" --profile softap --profile dns logs -f
 	fi
 fi
 
@@ -1213,9 +1332,9 @@ if [ "${TARGET_WIFI_MODE:-keep}" = "clear" ]; then
 	exit 0
 fi
 
-if [ "${TARGET_WIFI_MODE:-keep}" = "set" ] && [ "${TARGET_WIFI_SSID:-}" != "${AP_SSID:-}" ]; then
+if [ "${TARGET_WIFI_MODE:-keep}" = "set" ] && { [ "${TAKEOVER_MODE:-softap}" != "softap" ] || [ "${TARGET_WIFI_SSID:-}" != "${AP_SSID:-}" ]; }; then
 	info "Provisioning complete! Because TARGET_WIFI_MODE=set switched Wi-Fi to '${TARGET_WIFI_SSID}',"
-	info "the MixPad is rebooting onto '${TARGET_WIFI_SSID}' (not this SoftAP '${AP_SSID:-}'), so skipping SoftAP wait."
+	info "the MixPad is rebooting onto '${TARGET_WIFI_SSID}', so skipping automatic post-reboot wait."
 	info "Once it joins '${TARGET_WIFI_SSID}' and you find its IP, run post-boot verification with:"
 	info "  ./scripts/run.sh provision --device root@<NEW_LAN_IP> --verify-only"
 	info "Full log saved to $PROV_LOG_FILE"

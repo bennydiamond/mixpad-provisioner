@@ -55,7 +55,7 @@ rm_path() {
 # --- 1. Docker containers & locally built images -----------------------------
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
 	if docker info >/dev/null 2>&1; then
-		dc_args=(-f "$PROV_ROOT/docker-compose.yml")
+		dc_args=(-f "$PROV_ROOT/docker-compose.yml" --profile softap --profile dns)
 		[ -f "$ENV_FILE" ] && dc_args+=(--env-file "$ENV_FILE")
 
 		if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'takeover-softap'; then
@@ -72,7 +72,7 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
 				fi
 			done < <(AP_IFACE="${AP_IFACE:-}" docker compose "${dc_args[@]}" config --images 2>/dev/null || true)
 		else
-			info "Removing Docker containers and locally built images (softap, api)..."
+			info "Removing Docker containers and locally built images (softap, dns, api)..."
 			AP_IFACE="${AP_IFACE:-}" docker compose "${dc_args[@]}" down --rmi local --remove-orphans
 		fi
 	else

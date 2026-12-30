@@ -1,9 +1,13 @@
-# Stock Orvibo OTA takeover: softAP + DHCP + spoofed Orvibo OTA endpoints.
-# Point a factory-stock MixPad D1 at this laptop to serve it our own package.
-# See README.md. Both services share the host network namespace so they can
-# bind the real Wi-Fi interface and :53/:67/:80 on it.
+# Stock Orvibo OTA takeover stack.
+# Supports three modes (TAKEOVER_MODE in .env):
+#   softap       - softAP + DHCP + DNS + OTA API (profile: softap)
+#   dns          - DNS-only spoofer + OTA API on existing LAN/Wi-Fi (profile: dns)
+#   external-dns - OTA API only; user configures DNS rewrites externally (no profile)
+# See README.md. Services share the host network namespace so they can bind
+# the real interface and :53/:67/:80 directly.
 services:
   softap:
+    profiles: ["softap"]
     build: ./softap
     container_name: takeover-softap
     restart: unless-stopped
@@ -17,7 +21,7 @@ services:
     volumes:
       - ./captures:/captures
     environment:
-      AP_IFACE: ${AP_IFACE}
+      AP_IFACE: ${AP_IFACE:-}
       AP_SSID: ${AP_SSID:-MixPad-OTA}
       AP_PASSPHRASE: ${AP_PASSPHRASE:-}
       AP_CHANNEL: ${AP_CHANNEL:-6}
@@ -29,6 +33,23 @@ services:
       UPLINK_IFACE: ${UPLINK_IFACE:-}
       WIFI_SPOOF_MODE: ${WIFI_SPOOF_MODE:-1}
       ALLOWED_MACS: ${ALLOWED_MACS:-}
+      CAPTURE_FILE: ${CAPTURE_FILE:-}
+
+  dns:
+    profiles: ["dns"]
+    build: ./dns
+    container_name: takeover-dns
+    restart: unless-stopped
+    network_mode: host
+    # NET_RAW is only needed when --capture starts tcpdump.
+    cap_add:
+      - NET_RAW
+    volumes:
+      - ./captures:/captures
+    environment:
+      SERVER_IP: ${SERVER_IP:-}
+      SPOOF_DOMAINS: ${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}
+      UPSTREAM_DNS: ${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}
       CAPTURE_FILE: ${CAPTURE_FILE:-}
 
   api:
