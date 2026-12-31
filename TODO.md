@@ -1,33 +1,39 @@
-# TODO & Planned Experiments
+# TODO & Field Validation Notes
 
-## 1. Decoy AP + Stock Orvibo App Pairing (`WIFI_SPOOF_MODE=0`)
+## Field-Verified Findings
 
-**Goal:** Validate taking over a brand-new or factory-reset MixPad D1 *without* spoofing the
-user's real home Wi-Fi or touching their main AP/router.
+- **Initial Wi-Fi provisioning requires real internet / Orvibo cloud access (even via Matter):**
+  Tested on real MixPad D1 hardware: Matter provisioning via Apple Home (iPad) **failed** when
+  pointed at the offline laptop SoftAP (no internet access). Connecting the iPad to a working,
+  internet-connected 2.4 GHz Wi-Fi (same SSID/passphrase) succeeded immediately.
+- **Decoy AP mode (`TAKEOVER_MODE=softap`, `WIFI_SPOOF_MODE=0`) — field-verified:**
+  Provisioned a factory-reset MixPad onto a temporary internet-connected 2.4 GHz SSID
+  (`Mixpad-OTA` on a router/AP) via Matter/Apple Home, disabled that temporary SSID, and started
+  `run.sh up --release-wifi` with the matching SoftAP SSID/passphrase. The MixPad joined the
+  laptop SoftAP automatically and fetched the takeover payload.
+- **Same-Wi-Fi external DNS mode (`TAKEOVER_MODE=external-dns`) — field-verified:**
+  Tested with Pi-hole local DNS `A` records (`lgs.orvibo.com`, `homemate.orvibo.com`,
+  `download.orvibo.com` → provisioner LAN IP). Confirmed stock Orvibo firmware respects
+  DHCP-offered DNS. Note: Pi-hole must be restarted/flushed if a stale upstream IP for
+  `lgs.orvibo.com` is returned alongside the local IP, otherwise `libcurl` fails over to the real
+  Orvibo IP and bypasses the spoof.
+- **`block-ota` + reboot persistence + `--revert` — field-verified:**
+  Verified `/usr/bin/orb_start_upgrade` bind-mount shadow, `auto_upgrade=0`, `/proc/mounts`
+  detection (fixing BusyBox `mountpoint -q` returning false on regular-file bind mounts),
+  survival across reboot via `/etc/init.d/S50dropbear`, refusal logging in `/userdata/takeover.log`,
+  and clean restoration via `block-ota --revert`.
+- **`provision` with `TARGET_WIFI_MODE=clear`, `REPLACE_BOOT_SPLASH=1`, and active `block-ota` — field-verified:**
+  Provisioned over `external-dns` mode with `block-ota` active beforehand; verified clean boot
+  into OpenMixPad with Improv BLE Wi-Fi onboarding, `provision --verify-only` passing, and
+  implicit `block-ota` cleanup (no `orb_start_upgrade` mount, `/oem/no_ota.sh` removed, and
+  `S50dropbear` replaced cleanly).
 
-### Scenario
-1. User configures `WIFI_SPOOF_MODE=0` in `.env` (via `./scripts/init.sh`) with a dedicated
-   decoy `AP_SSID` / `AP_PASSPHRASE` (e.g. `MixPad-OTA`). Because `WIFI_SPOOF_MODE=0`,
-   `hostapd` disables the MAC allowlist so phones with randomized MACs and new MixPads can
-   join freely.
-2. User pairs the factory-reset MixPad through the normal Orvibo HomeMate app flow (which
-   pairs over Bluetooth and hands the MixPad the decoy SSID/passphrase).
-3. Once the MixPad joins the decoy AP, it hits our spoofed `lgs.orvibo.com` /
-   `homemate.orvibo.com` endpoints, downloads `HomeAI_OS_takeover_OTA.tar.gz`, enables SSH,
-   and `./scripts/run.sh provision` takes over from there.
+## Remaining / Untested Items
 
-### Open Questions to Experiment With on Real Hardware
-- **Phone connectivity during Orvibo BLE pairing:**
-  - Can the phone stay on cellular / normal home Wi-Fi while pairing the MixPad over BLE and
-    typing the decoy SSID/passphrase manually? (If yes, the phone never sees our spoofed DNS
-    at all!)
-  - Or does the Orvibo app require the phone itself to be connected to the decoy Wi-Fi
-    network?
-- **Cloud reachability when the phone is on the decoy AP:**
-  - If the phone *must* join the decoy AP (with `UPLINK_IFACE` NAT enabled so it has internet),
-    will the Orvibo app fail its cloud login/pairing checks because `dnsmasq` currently
-    spoofs `lgs.orvibo.com` and `homemate.orvibo.com` globally for all clients on the AP?
-  - **Possible refinement if the app complains:** Keep `UPLINK_IFACE` NAT enabled and only
-    enable Orvibo DNS spoofing after pairing completes (e.g. a `./scripts/run.sh spoof on|off`
-    toggle, or scoping DNS/firewall redirection to the MixPad's IP/MAC once it appears in
-    `dnsmasq.leases`).
+- **Built-in same-Wi-Fi DNS spoofer (`TAKEOVER_MODE=dns`):**
+  Implemented (`dns/` container with `dnsmasq` DNS-only on `SERVER_IP:53`), not tested on real
+  hardware.
+- **Online Decoy AP (`UPLINK_IFACE` NAT + delayed DNS spoofing):**
+  Not needed now that temporary-online-SSID → SoftAP and `external-dns` are both field-verified,
+  but could be explored if someone wants single-SSID onboarding + takeover without touching their
+  router/AP.

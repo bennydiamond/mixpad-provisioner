@@ -39,7 +39,7 @@
 #   -h, --help                 Show this help message and exit
 #
 # Resumability & safety:
-#   - Phase 1 locks in persistent SSH (S50dropbear + keys) and verifies key auth
+#   - Phase 1 sets up persistent SSH (S50dropbear + keys) and verifies key auth
 #     before any destructive step. SSH is never disrupted by later phases.
 #   - Phase 2 streams a full backup of /oem, /userdata, /orb_data, /overlay/upper,
 #     and /dev/block/by-name/boot RSCE resource image to backups/<mac>-<timestamp>/
@@ -846,7 +846,7 @@ REMOTE
 # --- Confirmation prompt -----------------------------------------------------
 if [ "$dry_run" = 0 ] && [ "$assume_yes" = 0 ]; then
 	printf '\nWARNING: This will permanently remove stock Orvibo firmware from %s\n' "$device" >&2
-	printf 'and install the full OpenMixPad stack. SSH access is locked in first and preserved.\n' >&2
+	printf 'and install the full OpenMixPad stack. Persistent SSH access is set up and verified first, and preserved throughout.\n' >&2
 	printf 'Continue? [y/N]: ' >&2
 	IFS= read -r ans || true
 	case "$ans" in
@@ -892,9 +892,9 @@ mark_phase() {
 # Phase 1/9: Lock in persistent SSH (S50dropbear, keys, shadow, S01logging)
 # ============================================================================
 if phase_done "phase_1_ssh"; then
-	info "[Phase 1/9] Persistent SSH & S01logging already locked in (skipping)."
+	info "[Phase 1/9] Persistent SSH & S01logging already set up (skipping)."
 else
-	info "[Phase 1/9] Locking in persistent SSH (S50dropbear), keys, shadow.custom, and S01logging..."
+	info "[Phase 1/9] Setting up persistent SSH (S50dropbear), keys, shadow.custom, and S01logging..."
 	pubkey_str="$(tr -d '\r\n' < "$SSH_PUBKEY_PATH")"
 	shadow_line="$(make_shadow_line "${ROOT_PASSWORD:-mixpad}")"
 	if [ "$dry_run" = 1 ]; then

@@ -88,15 +88,20 @@ resuming an interrupted run — are in the step-by-step guide below.
 ### 1. Re-enable SSH on each stock MixPad
 Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
 
-- **Same-Wi-Fi external DNS (`TAKEOVER_MODE=external-dns`, no SoftAP, no `:53`, field-verified):**
+- **Same-Wi-Fi external DNS (`TAKEOVER_MODE=external-dns`, no SoftAP, no `:53`, field-verified with Pi-hole):**
   If you already run Pi-hole, AdGuard Home, Unbound, or a router with local DNS overrides:
-  1. In `init.sh`, choose **Same-Wi-Fi external DNS** (`TAKEOVER_MODE=external-dns`) and confirm
+  1. Ensure the MixPad is already connected to your home 2.4 GHz Wi-Fi with normal internet access
+     (if factory-reset, onboard it first via the Orvibo app or Matter/Apple Home **before**
+     enabling the DNS overrides below — initial Wi-Fi provisioning fails without internet/cloud
+     access).
+  2. In `init.sh`, choose **Same-Wi-Fi external DNS** (`TAKEOVER_MODE=external-dns`) and confirm
      `SERVER_IP` is this machine's LAN IP.
-  2. Run `./scripts/build.sh` and `./scripts/run.sh up` — this starts **only** `takeover-api`
+  3. Run `./scripts/build.sh` and `./scripts/run.sh up` — this starts **only** `takeover-api`
      on `:80`.
-  3. Add DNS `A` overrides on your DNS server pointing `lgs.orvibo.com`, `homemate.orvibo.com`,
-     and `download.orvibo.com` to `SERVER_IP`.
-  4. Remove those DNS overrides once takeover/provisioning is finished.
+  4. Add DNS `A` overrides on your DNS server pointing `lgs.orvibo.com`, `homemate.orvibo.com`,
+     and `download.orvibo.com` to `SERVER_IP` (and restart/flush the DNS resolver if needed so no
+     stale Orvibo IP is returned alongside `SERVER_IP`).
+  5. Remove those DNS overrides once takeover/provisioning is finished.
 
 - **Same-Wi-Fi DNS spoofer (`TAKEOVER_MODE=dns`, no SoftAP — *untested*):**
   > [!WARNING]
@@ -139,26 +144,28 @@ Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
   target device MACs (comma-separated) in `ALLOWED_MACS`, and temporarily block those MACs
   on your main Wi-Fi controller (or power off your main AP). Power-cycle the MixPad so it
   joins the laptop softAP.
-- **SoftAP — factory-reset / never provisioned (`TAKEOVER_MODE=softap`, `WIFI_SPOOF_MODE=0`, Decoy AP mode):**
-  Initial Orvibo app onboarding requires real internet access to Orvibo's cloud, so a
-  factory-reset MixPad cannot complete initial app pairing directly on the offline/spoofed
-  SoftAP. Instead:
+- **SoftAP — factory-reset / never provisioned (`TAKEOVER_MODE=softap`, `WIFI_SPOOF_MODE=0`, Decoy AP mode, field-verified):**
+  Initial Wi-Fi onboarding on a factory-reset stock MixPad **requires real internet / Orvibo cloud
+  access** — it fails on an offline SoftAP even when provisioning via Matter (Apple Home). Instead:
   1. Choose decoy AP mode in `init.sh` (disables the MAC allowlist) with a temporary SSID
      (e.g. `Mixpad-OTA`) and WPA2 passphrase.
   2. Temporarily create a **real internet-connected 2.4 GHz Wi-Fi** (e.g. a temporary SSID
-     on your router/UniFi or a phone hotspot) with that exact same SSID and passphrase, and
-     pair the MixPad via the Orvibo app until it reaches its normal home screen (and update
-     it to the latest stock Orvibo firmware while online).
+     on your router/AP or a phone hotspot) with that exact same SSID and passphrase, and
+     provision Wi-Fi onto the MixPad (via the Orvibo app or Matter/Apple Home; update to the
+     latest stock Orvibo firmware while online).
   3. Disable that temporary Wi-Fi, then start `./scripts/run.sh up --release-wifi` on your
-     laptop — the MixPad will automatically reconnect to the SoftAP on its own.
+     laptop — the MixPad will automatically reconnect to the SoftAP on its own and fetch the
+     takeover payload.
 
   > [!TIP]
   > **Orvibo app failing to set Wi-Fi on a factory-reset MixPad?** (For example on GrapheneOS
   > or older phones/iPads.) Use **Matter provisioning** as a fallback — e.g. add the MixPad
-  > through Apple's **Home** app on a recent iPhone/iPad (while connected to the temporary
-  > 2.4 GHz Wi-Fi). Matter writes the Wi-Fi credentials directly to the MixPad, and once it
-  > joins that Wi-Fi you do **not** need to add it to the Orvibo app at all — the takeover
-  > only requires the device to be connected to the target Wi-Fi network.
+  > through Apple's **Home** app on a recent iPhone/iPad while connected to a **working,
+  > internet-connected** 2.4 GHz Wi-Fi (it will fail on an offline SoftAP with no internet).
+  > Matter writes the Wi-Fi credentials directly to the MixPad, and once it joins that Wi-Fi
+  > you do **not** need to add it to the Orvibo app at all — you can then either enable
+  > `TAKEOVER_MODE=external-dns` overrides on that same Wi-Fi, or disable the temporary SSID
+  > and start the matching SoftAP.
 - On the MixPad panel, open **Settings → System Update**. Be patient — the device hits
   `lgs.orvibo.com` HTTPS timeouts before falling back to plaintext `homemate.orvibo.com`, so
   the typical cadence is:
@@ -200,7 +207,7 @@ Preview with `--dry-run`, then run the full conversion:
 > OTA on its own, see [Optional: block stock Orvibo OTA](#optional-block-stock-orvibo-ota) below.
 
 What `provision` does (power-loss-safe, resumable):
-1. **Locks in persistent SSH first** (`S50dropbear`, `S01logging`, host keys, your
+1. **Sets up and verifies persistent SSH first** (`S50dropbear`, `S01logging`, host keys, your
    `authorized_keys`, and hashed `ROOT_PASSWORD`), then verifies key-auth SSH before making
    any destructive change. SSH is never disrupted by later phases.
 2. **Backs up every partition it will modify** (`/oem`, `/userdata`, `/orb_data`,
