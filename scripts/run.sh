@@ -283,19 +283,25 @@ if [ "$cmd" = "up" ]; then
 		if [ "$mode" = "dns" ]; then
 			warn "dns mode is UNTESTED — if the stock MixPad bypasses DHCP-offered DNS or fails to reach $SERVER_IP, use TAKEOVER_MODE=softap instead."
 			info "Next steps (same-Wi-Fi DNS spoofer mode [UNTESTED]):"
-			info "  1. Ensure your host firewall allows incoming TCP ${API_PORT:-80} and UDP/TCP 53."
+			info "  1. Ensure your host firewall is not blocking incoming TCP ${API_PORT:-80} or UDP/TCP 53"
+			info "     (e.g. 'sudo ufw status'; if active, allow port ${API_PORT:-80}/tcp and 53 from your LAN)."
 			info "  2. Point your router's DHCP DNS server (or per-device DNS for the MixPad) to: $SERVER_IP"
 			info "     (All non-Orvibo queries are forwarded to UPSTREAM_DNS=${UPSTREAM_DNS:-9.9.9.9,1.1.1.1}.)"
-			info "  3. Power-cycle/reconnect the MixPad if it has a cached DHCP lease, then open Settings -> System Update."
+			info "  3. Verify DNS overrides (each must return ONLY $SERVER_IP):"
+			info "       for d in lgs.orvibo.com homemate.orvibo.com download.orvibo.com; do dig @$SERVER_IP \$d A +short; done"
+			info "  4. Power-cycle/reconnect the MixPad if it has a cached DHCP lease, then open Settings -> System Update."
 		else
-			warn "external-dns mode is UNTESTED — if the stock MixPad bypasses local DNS or fails to reach $SERVER_IP, use TAKEOVER_MODE=softap instead."
-			info "Next steps (same-Wi-Fi external DNS mode [UNTESTED]):"
-			info "  1. Ensure your host firewall allows incoming TCP ${API_PORT:-80}."
+			info "Next steps (same-Wi-Fi external DNS mode):"
+			info "  1. Ensure your host firewall is not blocking incoming TCP ${API_PORT:-80}"
+			info "     (e.g. 'sudo ufw status'; if active, allow port ${API_PORT:-80}/tcp from your LAN)."
 			info "  2. Add DNS A-record overrides on your router / Pi-hole / AdGuard Home:"
 			for d in $(printf '%s' "${SPOOF_DOMAINS:-lgs.orvibo.com,homemate.orvibo.com,download.orvibo.com}" | tr ',' ' '); do
 				[ -n "$d" ] && info "       $d -> $SERVER_IP"
 			done
-			info "  3. Open Settings -> System Update on the MixPad."
+			info "  3. Verify each override against your DNS server (must return ONLY $SERVER_IP, no second real IP):"
+			info "       for d in lgs.orvibo.com homemate.orvibo.com download.orvibo.com; do dig @<DNS_IP> \$d A +short; done"
+			info "     (If a real Orvibo IP also appears, flush/restart your DNS resolver — e.g. Pi-hole: Restart DNS resolver.)"
+			info "  4. Open Settings -> System Update on the MixPad (reboot it once if it cached the old IP)."
 		fi
 		info "  (Assumes stock Orvibo firmware respects DHCP-offered DNS and does not bypass it.)"
 	fi
@@ -636,8 +642,10 @@ if [ "$cmd" = "block-ota" ]; then
 		mount -o remount,rw /overlay 2>/dev/null || true
 
 		# Drop the live shadow (loop in case it was ever stacked).
+		# Note: BusyBox `mountpoint -q` fails on regular-file bind mounts (ENOTDIR),
+		# so check /proc/mounts instead.
 		n=0
-		while mountpoint -q "$ORB" 2>/dev/null; do
+		while grep -q " $ORB " /proc/mounts 2>/dev/null; do
 			umount "$ORB" 2>/dev/null || break
 			n=$((n + 1)); [ "$n" -ge 10 ] && break
 		done
@@ -655,7 +663,7 @@ if [ "$cmd" = "block-ota" ]; then
 		mount -o remount,ro /overlay 2>/dev/null || true
 		mount -o remount,ro /oem 2>/dev/null || true
 
-		if mountpoint -q "$ORB" 2>/dev/null; then
+		if grep -q " $ORB " /proc/mounts 2>/dev/null; then
 			echo "note: live shadow still held (a process is using it); it is gone after the next reboot now that the hook is removed."
 		else
 			echo "OK: stock OTA updater restored."
@@ -730,40 +738,39 @@ NOOTA
 		# Persist the shadow: hook the bind-mount into the takeover S50dropbear, which rcS
 		# runs every boot. A brand-new S??* name would not run (glob expanded before /overlay
 		# mounts), so we extend the existing overlaid script.
+		# Refresh any existing hook block so upgrades/fixes take effect on re-run.
 		if [ -f "$S50" ]; then
-			if grep -q mixpad-block-ota "$S50"; then
-				echo "boot hook already present in S50dropbear"
+			awk '/# >>> mixpad-block-ota >>>/{skip=1} skip!=1{print} /# <<< mixpad-block-ota <<</{skip=0}' "$S50" > /tmp/S50.clean
+			awk '
+				!ins && /start\|""\)/ {
+					print
+					print "    # >>> mixpad-block-ota >>> (run.sh block-ota)"
+					print "    [ -x /oem/no_ota.sh ] && { grep -q \" /usr/bin/orb_start_upgrade \" /proc/mounts 2>/dev/null || mount --bind /oem/no_ota.sh /usr/bin/orb_start_upgrade 2>/dev/null; }"
+					print "    # <<< mixpad-block-ota <<<"
+					ins = 1; next
+				}
+				{ print }
+			' /tmp/S50.clean > /tmp/S50.blockota
+			rm -f /tmp/S50.clean
+			if grep -q mixpad-block-ota /tmp/S50.blockota; then
+				cat /tmp/S50.blockota > "$S50"; chmod 755 "$S50"
+				echo "installed boot hook into S50dropbear"
 			else
-				awk '
-					!ins && /start\|""\)/ {
-						print
-						print "    # >>> mixpad-block-ota >>> (run.sh block-ota)"
-						print "    [ -x /oem/no_ota.sh ] && { mountpoint -q /usr/bin/orb_start_upgrade 2>/dev/null || mount --bind /oem/no_ota.sh /usr/bin/orb_start_upgrade 2>/dev/null; }"
-						print "    # <<< mixpad-block-ota <<<"
-						ins = 1; next
-					}
-					{ print }
-				' "$S50" > /tmp/S50.blockota
-				if grep -q mixpad-block-ota /tmp/S50.blockota; then
-					cat /tmp/S50.blockota > "$S50"; chmod 755 "$S50"
-					echo "installed boot hook into S50dropbear"
-				else
-					echo "WARN: no insertion anchor in S50dropbear; boot persistence NOT installed (live shadow still active)" >&2
-				fi
-				rm -f /tmp/S50.blockota
+				echo "WARN: no insertion anchor in S50dropbear; boot persistence NOT installed (live shadow still active)" >&2
 			fi
+			rm -f /tmp/S50.blockota
 		else
 			echo "WARN: $S50 absent; cannot persist across reboot (is this a takeover device?)" >&2
 		fi
 
 		# Apply now: drop any staged package, then bind-mount the shadow live.
 		rm -f /oem/upgrade.mark /userdata/upgrade_failed_mark 2>/dev/null || true
-		mountpoint -q "$ORB" 2>/dev/null || mount --bind /oem/no_ota.sh "$ORB"
+		grep -q " $ORB " /proc/mounts 2>/dev/null || mount --bind /oem/no_ota.sh "$ORB"
 		sync
 		mount -o remount,ro /overlay 2>/dev/null || true
 		mount -o remount,ro /oem 2>/dev/null || true
 
-		if mountpoint -q "$ORB" 2>/dev/null; then
+		if grep -q " $ORB " /proc/mounts 2>/dev/null; then
 			echo "OK: $ORB is shadowed; stock OTA is neutralized."
 		else
 			echo "ERROR: bind-mount verification failed" >&2; exit 1
@@ -897,7 +904,7 @@ else
 		# Undo any prior `block-ota`: conversion removes stock OTA entirely, so the shadow
 		# is moot. The new S50dropbear below replaces the takeover boot hook and Phase 4
 		# drops blackboard.ini; here we only clear the live bind-mount and its backing file.
-		d_ssh 'while mountpoint -q /usr/bin/orb_start_upgrade 2>/dev/null; do umount /usr/bin/orb_start_upgrade 2>/dev/null || break; done; rm -f /oem/no_ota.sh'
+		d_ssh 'while grep -q " /usr/bin/orb_start_upgrade " /proc/mounts 2>/dev/null; do umount /usr/bin/orb_start_upgrade 2>/dev/null || break; done; rm -f /oem/no_ota.sh'
 		# Host keys (generate if absent), authorized_keys, shadow.custom
 		d_ssh '
 			mkdir -p /oem/dropbear /oem/ssh_keys

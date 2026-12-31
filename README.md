@@ -27,7 +27,7 @@ directly for ongoing updates.
     host, or you'd rather control that by hand. Not automatic on every `up`, since it's a host-wide
     change (it can affect Wi-Fi on the host beyond this toolkit) that should be opt-in, not a
     surprise side effect.
-- **If using `TAKEOVER_MODE=dns` or `TAKEOVER_MODE=external-dns` (same Wi-Fi / no SoftAP — *both untested*):**
+- **If using `TAKEOVER_MODE=external-dns` (field-verified) or `TAKEOVER_MODE=dns` (*untested*) — same Wi-Fi / no SoftAP:**
   - No Wi-Fi AP mode or NetworkManager release required — works over your existing Wi-Fi or wired Ethernet.
   - Host firewall must allow incoming TCP `80` (and UDP/TCP `53` for `TAKEOVER_MODE=dns`; `dnsmasq`
     binds only `SERVER_IP:53`, so it coexists cleanly with `systemd-resolved` on `127.0.0.53:53`).
@@ -88,11 +88,21 @@ resuming an interrupted run — are in the step-by-step guide below.
 ### 1. Re-enable SSH on each stock MixPad
 Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
 
+- **Same-Wi-Fi external DNS (`TAKEOVER_MODE=external-dns`, no SoftAP, no `:53`, field-verified):**
+  If you already run Pi-hole, AdGuard Home, Unbound, or a router with local DNS overrides:
+  1. In `init.sh`, choose **Same-Wi-Fi external DNS** (`TAKEOVER_MODE=external-dns`) and confirm
+     `SERVER_IP` is this machine's LAN IP.
+  2. Run `./scripts/build.sh` and `./scripts/run.sh up` — this starts **only** `takeover-api`
+     on `:80`.
+  3. Add DNS `A` overrides on your DNS server pointing `lgs.orvibo.com`, `homemate.orvibo.com`,
+     and `download.orvibo.com` to `SERVER_IP`.
+  4. Remove those DNS overrides once takeover/provisioning is finished.
+
 - **Same-Wi-Fi DNS spoofer (`TAKEOVER_MODE=dns`, no SoftAP — *untested*):**
   > [!WARNING]
-  > Both same-Wi-Fi DNS modes (`dns` and `external-dns`) are **untested** on real hardware. They
-  > assume stock Orvibo firmware respects DHCP-offered DNS rather than bypassing it with hardcoded
-  > resolvers. If they do not work on your MixPad, fall back to `TAKEOVER_MODE=softap`.
+  > Built-in `TAKEOVER_MODE=dns` mode is **untested** on real hardware (unlike `external-dns` and
+  > `softap`, which are field-verified). If it does not work on your MixPad, use `external-dns` or
+  > fall back to `TAKEOVER_MODE=softap`.
 
   Keep both the MixPad and the provisioner machine on your existing home Wi-Fi/LAN.
   1. In `init.sh`, choose **Same-Wi-Fi DNS spoofer** (`TAKEOVER_MODE=dns`) and confirm
@@ -104,15 +114,25 @@ Choose the networking mode in `init.sh` (`TAKEOVER_MODE`):
      `SERVER_IP`. Power-cycle or reconnect the MixPad so it picks up the new DNS server.
   4. Revert your router's DNS setting once takeover/provisioning is finished.
 
-- **Same-Wi-Fi external DNS (`TAKEOVER_MODE=external-dns`, no SoftAP, no `:53` — *untested*):**
-  If you already run Pi-hole, AdGuard Home, Unbound, or a router with local DNS overrides:
-  1. In `init.sh`, choose **Same-Wi-Fi external DNS** (`TAKEOVER_MODE=external-dns`) and confirm
-     `SERVER_IP` is this machine's LAN IP.
-  2. Run `./scripts/build.sh` and `./scripts/run.sh up` — this starts **only** `takeover-api`
-     on `:80`.
-  3. Add DNS `A` overrides on your DNS server pointing `lgs.orvibo.com`, `homemate.orvibo.com`,
-     and `download.orvibo.com` to `SERVER_IP`.
-  4. Remove those DNS overrides once takeover/provisioning is finished.
+  > [!TIP]
+  > **Troubleshooting same-Wi-Fi DNS & firewall (`dns` / `external-dns`):**
+  > - **Check host firewall:** Make sure incoming TCP `80` (and UDP/TCP `53` for `dns` mode) is not
+  >   blocked on the provisioner host — e.g. on Ubuntu run `sudo ufw status`; if active, allow your
+  >   LAN subnet (`sudo ufw allow from <LAN_SUBNET> to any port 80 proto tcp`, plus `port 53` for
+  >   `dns` mode).
+  > - **Verify DNS overrides:** Test each domain directly against your DNS server (`SERVER_IP` for
+  >   `dns` mode, or your router/Pi-hole IP for `external-dns` mode):
+  >   ```bash
+  >   dig @<DNS_IP> lgs.orvibo.com A +short
+  >   dig @<DNS_IP> homemate.orvibo.com A +short
+  >   dig @<DNS_IP> download.orvibo.com A +short
+  >   ```
+  >   Every query **must return only `SERVER_IP`**. If a real Orvibo IP is also returned alongside
+  >   `SERVER_IP`, the MixPad's `libcurl` will fail over to the real IP and bypass the spoof —
+  >   flush/restart your DNS resolver (e.g. in Pi-hole: **Settings → System → Restart DNS resolver**;
+  >   note that Pi-hole normally labels Local DNS answers as `Served from cache`).
+  > - **MixPad still not hitting `takeover-api`?** Reboot the MixPad once so it clears any cached
+  >   DNS/DHCP state, then check `./scripts/run.sh logs api`.
 
 - **SoftAP — already on your home Wi-Fi (`TAKEOVER_MODE=softap`, `WIFI_SPOOF_MODE=1`, field-verified):** In `init.sh`, choose
   SoftAP + Wi-Fi spoof mode, set `AP_SSID` and `AP_PASSPHRASE` to match your real Wi-Fi, list all

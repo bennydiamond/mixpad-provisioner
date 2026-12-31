@@ -123,7 +123,7 @@ else
 	printf '  2) Same-Wi-Fi DNS spoofer (TAKEOVER_MODE=dns) [UNTESTED] - No SoftAP; stay on your existing LAN/Wi-Fi.\n' >&2
 	printf '     Runs a built-in DNS spoofer (:53) + OTA API (:80). Point your router/DHCP DNS\n' >&2
 	printf '     (or the MixPad'\''s DNS) to this machine'\''s LAN IP.\n' >&2
-	printf '  3) Same-Wi-Fi external DNS (TAKEOVER_MODE=external-dns) [UNTESTED] - No SoftAP, no :53.\n' >&2
+	printf '  3) Same-Wi-Fi external DNS (TAKEOVER_MODE=external-dns) - No SoftAP, no :53 (field-verified).\n' >&2
 	printf '     Runs only the OTA API (:80); configure DNS overrides for Orvibo OTA domains\n' >&2
 	printf '     directly on your router, Pi-hole, or AdGuard Home.\n' >&2
 	printf '  (Note: Modes 2 & 3 assume the stock MixPad uses the DHCP-offered DNS server.)\n' >&2
